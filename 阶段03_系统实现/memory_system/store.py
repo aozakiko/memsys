@@ -6,7 +6,7 @@ consensus, storage-device failure tolerance or atomicity across remote services.
 """
 from __future__ import annotations
 
-from collections import Counter, defaultdict, deque
+from collections import Counter, OrderedDict, defaultdict, deque
 from dataclasses import asdict, dataclass, replace,field
 from datetime import datetime,timezone
 import hashlib
@@ -25,6 +25,7 @@ import zlib
 from .extraction import RuleExtractor
 from .vector import HashEmbedding, LocalEmbedding, LSHIndex, cosine, token_cost, tokenize
 from .lexical import BM25Index
+from .temporal import ValidityIndex
 
 
 class StorageCorruption(RuntimeError):
@@ -130,9 +131,16 @@ class Snapshot:
     memories:object
     events:tuple
     archive_cache:object=field(default_factory=lambda:MappingProxyType({}))
+    _index_identity:object=field(default_factory=object,init=False,repr=False,compare=False)
 
     @property
     def sequence(self):return self.seq
+
+    def _reuse_indexes_from(self, previous):
+        # Internal snapshots may share derived indexes if visibility, content
+        # and intervals did not change. A caller-created snapshot has its own key.
+        object.__setattr__(self, "_index_identity", previous._index_identity)
+        return self
 
 
 class _WriterLock:
@@ -205,6 +213,7 @@ class MemoryStore:
         self._vector_cache={}
         self._index_cache={}
         self._lexical_cache={}
+        self._temporal_cache=OrderedDict()
         self._write_lookup=defaultdict(set)
         self._working=defaultdict(lambda:deque(maxlen=32))
         self._closed=False
@@ -327,8 +336,9 @@ class MemoryStore:
             for key in deleted:data.pop(key,None)
             for memory in changes:data[memory.id]=memory
             eventlist=list(previous.events)+[MappingProxyType(dict(e)) for e in events]
-            self._state=Snapshot(transaction["seq"],previous.index_version+int(index_changed),
-                                 MappingProxyType(data),tuple(eventlist[-self.event_limit:]))
+            state=Snapshot(transaction["seq"],previous.index_version+int(index_changed),
+                           MappingProxyType(data),tuple(eventlist[-self.event_limit:]))
+            self._state=state if index_changed else state._reuse_indexes_from(previous)
             for key in deleted:
                 old=previous.memories.get(key)
                 if old is not None:self._write_lookup[self._write_key(old)].discard(key)
@@ -345,9 +355,10 @@ class MemoryStore:
         self._assert_open()
         with self._mutex:
             state=self._state
+            if not include_archived:return state
             cache={m.id:Memory.from_dict(self._archive_load(m)) for m in state.memories.values()
-                   if include_archived and m.status=="archived"}
-            return replace(state,archive_cache=MappingProxyType(cache))
+                   if m.status=="archived"}
+            return replace(state,archive_cache=MappingProxyType(cache))._reuse_indexes_from(state)
 
     def checkpoint(self):
         try:return self._checkpoint_impl()
@@ -576,7 +587,7 @@ class MemoryStore:
         return {"documents":len(unique),"encoded":len(missing),"embedding_backend":self.embedder.name}
 
     def _get_lexical_index(self,state,user_id,session_id,include_archived=False):
-        key=(state.index_version,user_id,session_id,bool(include_archived))
+        key=(state._index_identity,user_id,session_id,bool(include_archived))
         with self._index_mutex:
             if key not in self._lexical_cache:
                 docs={m.id:" ".join((self._materialize(m,state).content,m.subject,m.predicate,m.object))
@@ -586,7 +597,7 @@ class MemoryStore:
             return self._lexical_cache[key]
 
     def _get_index(self,state,user_id,session_id):
-        key=(state.index_version,user_id,session_id)
+        key=(state._index_identity,user_id,session_id)
         with self._index_mutex:
             if key not in self._index_cache:
                 vectors={m.id:(m.embedding if m.embedding and m.embedding_backend==self.embedder.name else self._vector(m.content))
@@ -595,6 +606,32 @@ class MemoryStore:
                 index=LSHIndex(vectors,self.lsh_tables,self.lsh_bits)
                 self._index_cache={key:index} # Bound derived cache generations.
             return self._index_cache[key]
+
+    def _get_temporal_index(self,state):
+        key=state._index_identity
+        with self._index_mutex:
+            index=self._temporal_cache.get(key)
+            if index is None:
+                index=ValidityIndex(state.memories.values())
+                self._temporal_cache[key]=index
+                if len(self._temporal_cache)>4:self._temporal_cache.popitem(last=False)
+            else:
+                self._temporal_cache.move_to_end(key)
+            return index
+
+    def _eligible_records(self,state,user_id,session_id,instant,historical,include_archived,backend):
+        if backend=="indexed":
+            ids=self._get_temporal_index(state).visible_ids(user_id,session_id,instant,
+                                                           historical=historical,include_archived=include_archived)
+            return {mid:state.memories[mid] for mid in ids}
+        records={}
+        for memory in state.memories.values():
+            if not self._accessible(memory,user_id,session_id):continue
+            allowed_status=(memory.status=="active" or historical and memory.status=="superseded"
+                            or include_archived and memory.status=="archived")
+            if allowed_status and memory.valid_from<=instant and (memory.valid_to is None or instant<memory.valid_to):
+                records[memory.id]=memory
+        return records
 
     @staticmethod
     def _decay(memory,now,half_life_days=30,decay_mode="half_life"):
@@ -610,7 +647,7 @@ class MemoryStore:
               enable_semantic=True,enable_lexical=True,enable_structure=True,enable_mmr=True,
               semantic=None,lexical=None,structure=None,mmr=None,candidate_count=40,
               half_life_days=30,decay_mode="half_life",exact_fallback=True,tokenizer=None,
-              mmr_lambda=0.75,now=None,snapshot=None):
+              mmr_lambda=0.75,now=None,snapshot=None,temporal_backend="indexed",route_weight=0.0,min_evidence=None):
         started=time.perf_counter();self._assert_open()
         tokenizer=tokenizer if tokenizer is not None else self.default_tokenizer
         if semantic is not None:enable_semantic=semantic
@@ -619,19 +656,20 @@ class MemoryStore:
         if mmr is not None:enable_mmr=mmr
         if len(weights)!=4 or any(not math.isfinite(float(w)) or w<0 for w in weights) or sum(weights)<=0:
             raise ValueError("Four finite non-negative weights required")
+        if not isinstance(route_weight,(int,float)) or not 0<=route_weight<=1:
+            raise ValueError("route_weight must be in [0,1]")
+        if min_evidence is not None and (not isinstance(min_evidence,(int,float)) or not 0<=min_evidence<=1):
+            raise ValueError("min_evidence must be in [0,1] or None")
         if top_k<0 or token_budget<0:raise ValueError("Non-negative limits required")
+        if temporal_backend not in {"indexed","scan"}:raise ValueError("temporal_backend must be indexed or scan")
         weights=tuple(w/sum(weights) for w in weights)
         state=snapshot or self.snapshot(include_archived=include_archived) # Captured once for the entire query.
         instant=stamp(as_of,default=self.clock())
         now=stamp(now,default=self.clock())
-        records={}
-        for m in state.memories.values():
-            if not self._accessible(m,user_id,session_id):continue
-            allowed_status=m.status=="active" or (as_of is not None and m.status=="superseded")
-            if include_archived and m.status=="archived":allowed_status=True
-            if not allowed_status:continue
-            if not (m.valid_from<=instant and (m.valid_to is None or instant<m.valid_to)):continue
-            records[m.id]=m
+        eligibility_started=time.perf_counter()
+        records=self._eligible_records(state,user_id,session_id,instant,as_of is not None,include_archived,temporal_backend)
+        temporal_diagnostics={"backend":temporal_backend,"eligible_records":len(records),
+                              "latency_ms":(time.perf_counter()-eligibility_started)*1000}
         index=self._get_index(state,user_id,session_id)
         if include_archived and enable_semantic:
             vectors=dict(index.vectors)
@@ -681,6 +719,13 @@ class MemoryStore:
                 frontier=next_frontier-visited;visited.update(next_frontier)
             structure_scores=dict(sorted(structure_scores.items(),key=lambda p:(-p[1],p[0]))[:candidate_count])
         candidates=set(semantic_scores)|set(lexical_scores)|set(structure_scores)
+        ranking_diagnostics=None
+        experimental=route_weight>0 or min_evidence is not None
+        if experimental:
+            best_lexical=max(lexical_scores.values(),default=0.0)
+            identifiers={term for term in query_terms if term.isascii() and
+                         any(c.isalpha() for c in term) and any(c.isdigit() for c in term)}
+            strongest=0.0
         scores={}
         access_max=max([m.access_count for m in records.values()]+[1])
         for key in candidates:
@@ -690,10 +735,32 @@ class MemoryStore:
             # Purely unrelated ANN results must not be inserted simply because
             # importance/recency are high: keep evidence relevance explicit.
             if related<=0 and key not in lexical_scores and key not in structure_scores:continue
+            if experimental:
+                lexical_support=coverage=0.0
+                if key in lexical_scores:
+                    hits=set()
+                    if identifiers or min_evidence is not None:
+                        content=self._materialize(m,state).content
+                        hits=query_terms.intersection(tokenize(" ".join((content,m.subject,m.predicate,m.object))))
+                    exact_id=not identifiers.isdisjoint(hits)
+                    lexical_support=1.0 if exact_id else 0.85*lexical_scores[key]/best_lexical
+                    coverage=1.0 if exact_id else len(hits)/max(1,len(query_terms))
+                if min_evidence is not None:
+                    # A graph path can rank evidence but is not direct support for the query.
+                    strongest=max(strongest,min(1.0,related) if key in semantic_scores else 0.0,coverage)
+                if route_weight:
+                    support=max(lexical_support,structure_scores.get(key,0.0))
+                    related=(1.0-route_weight)*min(1.0,related)+route_weight*support
             access=math.log1p(m.access_count)/math.log1p(access_max)
             recency=self._decay(m,now,half_life_days,decay_mode)
             components=(related,m.importance,recency,access)
             scores[key]=(sum(a*b for a,b in zip(weights,components)),components)
+        if experimental:
+            blocked=min_evidence is not None and strongest<min_evidence
+            if blocked:scores.clear()
+            ranking_diagnostics={"route_weight":route_weight,"min_evidence":min_evidence,
+                                 "max_direct_evidence":strongest if min_evidence is not None else None,
+                                 "evidence_gate_blocked":blocked}
         selected=[];package=[];used=token_cost([] ,tokenizer)
         while scores and len(selected)<top_k:
             def make_item(key):
@@ -747,7 +814,8 @@ class MemoryStore:
                 "tokenizer":getattr(tokenizer,"name",type(tokenizer).__name__) if tokenizer else None,
                 "embedding_backend":self.embedder.name,"ann":diagnostics,"lexical":lexical_diagnostics,
                 "latency_ms":(time.perf_counter()-started)*1000,"candidate_count":len(candidates),
-                "index_version":state.index_version}
+                "index_version":state.index_version,"temporal":temporal_diagnostics,
+                **({"ranking":ranking_diagnostics} if ranking_diagnostics is not None else {})}
 
     def _archive_load(self,memory):
         if not memory.archive_ref:raise StorageCorruption("Archive record lacks archive_ref")
@@ -880,7 +948,9 @@ class MemoryStore:
             for path in (self.path/"archive").glob("*.json.zlib"):
                 if path.name not in referenced:path.unlink()
             # Clear cached content representations and recent working memory.
-            self._vector_cache.clear();self._index_cache.clear();self._working.clear()
+            self._vector_cache.clear();self._working.clear()
+            with self._index_mutex:
+                self._index_cache.clear();self._lexical_cache.clear();self._temporal_cache.clear()
             return {"seq":seq,"deleted_ids":sorted(ids)}
 
     def timeline(self,user_id,session_id,memory_id=None):

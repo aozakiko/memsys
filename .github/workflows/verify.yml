@@ -18,4 +18,7 @@ jobs:
         working-directory: 阶段03_系统实现
       - run: python '阶段04_实验评测/v2/generate_dataset_v2.py'
       - run: python -m pytest -q '阶段04_实验评测/v2/test_protocol_v2.py' -k 'not public_annotation'
+      - run: python -m pytest -q '阶段04_实验评测/v4/test_protocol_v4.py'
+      - run: python '阶段04_实验评测/v4/run_temporal_benchmark.py' --sizes 100 --queries 3 --warmup 1 --output "$RUNNER_TEMP/temporal-smoke"
+      - run: python '阶段04_实验评测/v4/verify_temporal_benchmark.py' "$RUNNER_TEMP/temporal-smoke"
       - run: python '阶段04_实验评测/v3/run_atomic_recovery.py' --random-trials 3 --output "$RUNNER_TEMP/atomic-recovery.json"

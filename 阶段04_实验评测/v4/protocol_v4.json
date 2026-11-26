@@ -1,0 +1,29 @@
+{
+  "protocol": "campus-retrieval-v4",
+  "scope": "Structured synthetic evidence retrieval on the previously published V2 split. The test split is held out from this run's config selection, not a fresh independent dataset.",
+  "variants": {
+    "baseline": {},
+    "blend_35": {"route_weight": 0.35},
+    "blend_65": {"route_weight": 0.65},
+    "blend_65_gate_55": {"route_weight": 0.65, "min_evidence": 0.55},
+    "blend_65_gate_70": {"route_weight": 0.65, "min_evidence": 0.7},
+    "gate_70": {"min_evidence": 0.7}
+  },
+  "selection": {
+    "max_extra_empty_answerable_queries": 1,
+    "must_have_zero_forbidden_evidence": true,
+    "maximize_in_order": ["complete_evidence_count", "empty_negative_count", "evidence_recall"],
+    "tie_break": "earlier variant in this protocol"
+  },
+  "budget": {"1200": 256, "2400": 512, "3600": 768, "4800": 1024},
+  "fixed_software_choices": {
+    "checkpoint_every": 1000,
+    "lexical_backend": "bm25",
+    "embedding_batch_size": 16,
+    "embedding_threads": 4,
+    "record_access": false,
+    "time_backend_primary": "indexed",
+    "time_backend_control": "scan"
+  },
+  "test_comparison": "Run only baseline and the frozen selection on test. Within each held-out snapshot compare both indexed and scan, alternating call order. Timing is diagnostic on this serial workload, not a service guarantee."
+}

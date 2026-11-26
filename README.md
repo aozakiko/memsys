@@ -1,6 +1,6 @@
 # 面向智能体的长期记忆存储系统
 
-毕业设计的代码仓库。系统实现段式文件、预写日志、检查点、单写者和快照读，以及记忆写入、混合检索、归档和时间线演示。默认离线，使用规则抽取、字符哈希向量与 BM25；本地 BGE、Qwen 和对应的分词器可选。当前第三轮补充独立事件时间和单轮写入事务，作为工程预研验证。
+毕业设计的代码仓库。系统实现段式文件、预写日志、检查点、单写者和快照读，以及记忆写入、混合检索、归档和时间线演示。默认离线，使用规则抽取、字符哈希向量与 BM25；本地 BGE、Qwen 和对应的分词器可选。第四轮在整轮写入事务之上加入按权限和快照分区的有效期索引，以及可选的混合排序和证据门槛。
 
 ## 运行
 
@@ -22,9 +22,11 @@ python -X utf8 -m memory_system --data demo_data serve --port 8765
 python -m pip install './阶段03_系统实现[test]' numpy tokenizers
 python -m pytest -q '阶段03_系统实现/tests'
 python '阶段04_实验评测/v3/run_atomic_recovery.py' --seed 20261126 --random-trials 12 --output atomic-recovery-repeat.json
+python '阶段04_实验评测/v4/run_temporal_benchmark.py' --output temporal-repeat
+python '阶段04_实验评测/v4/verify_temporal_benchmark.py' temporal-repeat
 ```
 
-故障注入使用合成记忆和临时目录。第二轮[评测脚本](阶段04_实验评测/v2/README.md)保留在同一目录结构下；原始数据、私有标签、已生成结果和冻结版本留在本地工作区。第三轮记忆包增加时间字段，预算和排名比较需按版本分别报告。
+故障注入和时序对照使用合成记忆和临时目录。第二轮[评测脚本](阶段04_实验评测/v2/README.md)保留在同一目录结构下；原始数据、私有标签、已生成结果和冻结版本留在本地工作区。第三轮记忆包增加时间字段，预算和排名比较需按版本分别报告。[第四轮评测](阶段04_实验评测/v4/README.md)先在开发集选配置，再运行基线和冻结配置的测试集对照。
 
 ## 代码同步
 

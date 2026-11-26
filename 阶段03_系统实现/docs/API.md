@@ -30,9 +30,13 @@ with MemoryStore('run_data', checkpoint_every=64, segment_bytes=2_000_000) as st
 
 ## 查询
 
-`query(user_id,session_id,text, *, as_of=None,top_k=8,token_budget=1000,entity=None,hops=2,weights=(.55,.2,.15,.1),include_archived=False,record_access=True,enable_semantic=True,enable_lexical=True,enable_structure=True,enable_mmr=True,semantic=None,lexical=None,structure=None,mmr=None,candidate_count=40,half_life_days=30,decay_mode='half_life',exact_fallback=True,tokenizer=None,mmr_lambda=.75,now=None,snapshot=None)`
+`query(user_id,session_id,text, *, as_of=None,top_k=8,token_budget=1000,entity=None,hops=2,weights=(.55,.2,.15,.1),include_archived=False,record_access=True,enable_semantic=True,enable_lexical=True,enable_structure=True,enable_mmr=True,semantic=None,lexical=None,structure=None,mmr=None,candidate_count=40,half_life_days=30,decay_mode='half_life',exact_fallback=True,tokenizer=None,mmr_lambda=.75,now=None,snapshot=None,temporal_backend='indexed',route_weight=0.0,min_evidence=None)`
 
 `semantic/lexical/structure/mmr`为对应`enable_*`参数的兼容别名；值非None时覆盖对应开关。
+
+第四轮默认 `temporal_backend='indexed'`，也可传 `'scan'` 做逐条扫描对照。两者按同一快照和同一 `[valid_from, valid_to)` 过滤；`temporal` 返回后端、允许入候选的记录数和过滤耗时。该耗时可能包含首次索引构建，不包含整体检索。`event_time` 是内容元数据，不决定此权限与时效过滤。
+
+`route_weight` 为 `[0,1]`，将部分语义相关性与字面及图路径信号混合，默认 `0.0` 保留原四项排序行为。可选 `min_evidence` 为 `[0,1]`；直接证据不足时返回空记忆包。图路径本身不能满足门槛。启用任一选项时返回 `ranking` 诊断，未启用时不改变包的计量字段；直接证据分不表示答案概率，空包也不等于生成模型拒答。上述参数可在 `POST /api/query` 的 JSON 中传入。
 
 返回：
 
