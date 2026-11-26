@@ -1,0 +1,2 @@
+# Preserve exact source bytes for experiment SHA-256 verification.
+* -text whitespace=cr-at-eol,-blank-at-eof

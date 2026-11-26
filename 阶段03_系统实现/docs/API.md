@@ -1,0 +1,68 @@
+# 核心 API 与实验接口
+
+第二轮补充（2026-11-26）：`MemoryStore`增加`embedder`对象注入、`vector_backend='transformers'`及`embedding_model_path`、`lexical_backend='bm25'|'overlap'`、`default_tokenizer`。默认字面后端现为真实BM25，旧结果用overlap，不将两版分数混用。新增`precompute_embeddings(texts)`只做文档向量批量预计算，不创建持久记录。查询若配置编码器的`encode_query`会使用查询入口，与文档缓存分离；返回新增`tokenizer`和`lexical`诊断。
+
+`write(...,uncertain=True)`将新候选放入pending且不替代/去重已确认事实；`ingest`对抽取器的不确定标志或confidence<0.5执行相同确定性准入规则。默认规则相对时间以UTC+08:00锚定，只覆盖有限语法，复杂指代和时间不能据此声称已解决。神经抽取器使用原文作证据，并只对当前客体所属子句做否定规范化。
+
+可选`generation.TransformersGenerator`、`EvidenceQA`与`TransformersExtractor`仅从显式本地目录加载模型。`EvidenceQA.answer(store,user,session,question,memory_budget=1000,max_new_tokens=96,**query_options)`真实生成并检查完整chat预算，结果中的`faithfulness_verified=False`表示没有自动完成语义忠实性评价。配置生成器后Web支持`POST /api/answer`，text为问题；未配置时明确报错。
+
+真实模型启动/缓存/版本及边界详见[语义模式与生成问答](语义模式与生成问答_v2.md)。下方签名与本轮实现对应；JSON仅演示基础字段。
+
+```python
+from memory_system import MemoryStore
+with MemoryStore('run_data', checkpoint_every=64, segment_bytes=2_000_000) as store:
+    written = store.write('user-01', 'session-01', '我现在住在武汉',
+                          subject='user-01', predicate='居住城市', object='武汉',
+                          valid_from='2026-11-01', correction=True)
+    package = store.query('user-01', 'session-01', '居住城市',
+                          token_budget=5000, record_access=False)
+```
+
+## 写入
+
+`write(user_id,session_id,content, *, kind='fact', subject='',predicate='',object='',valid_from=None,valid_to=None,shared=False,correction=False,permanent=False,protected=False,importance=0.5,confidence=1.0,topic='',condition='',now=None,deduplicate=True,resolve_conflicts=True,semantic_dedup=False,multi_valued=None,negated=False,uncertain=False,event_time=None)`
+
+返回 `{id,memory_id,action,seq,memory}`。`action` 为 `inserted/duplicate/updated/pending_conflict/pending_extraction`。`multi_valued=None`时按构造器的多值关系集合判定；`negated`保存否定事实；`uncertain=True`进入pending且不覆盖已确认条目。无 `valid_from` 时取写入时刻；`now` 与构造器的 `clock` 用于可复现机制测试。
+
+第三轮：`ingest(user_id,session_id,text,**options)` 先完成抽取及候选校验，再对同轮候选确定性去重和处理冲突，提交一次事务。返回 `{extractor,seq,results}`；各候选行共享同一序号。候选行的 `action` 表示在本轮规划时执行的操作，`memory` 为对应 ID 在该轮提交后的状态。空候选不会增加持久序号。写入响应丢失时，已刷盘的完整事务仍可能在重启后出现；调用方不得将未收到响应当成回滚证明。
+
+`event_time` 是可选的独立发生时间，未知或旧记录缺字段时返回 `null`。列表、写入结果和记忆包均用 UTC ISO 格式返回已知值，已知值也可出现在生命周期事件中；时间线的 `at` 仍为操作时刻。`as_of` 仍按 `[valid_from, valid_to)` 筛选，`event_time` 元数据计入记忆包预算。命令行 `write --event-time ...` 与 `POST /api/write` 的 `event_time` 可显式传入。
+
+## 查询
+
+`query(user_id,session_id,text, *, as_of=None,top_k=8,token_budget=1000,entity=None,hops=2,weights=(.55,.2,.15,.1),include_archived=False,record_access=True,enable_semantic=True,enable_lexical=True,enable_structure=True,enable_mmr=True,semantic=None,lexical=None,structure=None,mmr=None,candidate_count=40,half_life_days=30,decay_mode='half_life',exact_fallback=True,tokenizer=None,mmr_lambda=.75,now=None,snapshot=None)`
+
+`semantic/lexical/structure/mmr`为对应`enable_*`参数的兼容别名；值非None时覆盖对应开关。
+
+返回：
+
+```json
+{"snapshot_seq": 1, "memories": [{"id": "...", "content": "...", "kind": "fact",
+ "subject": "...", "predicate": "...", "object": "...", "valid_from": "...",
+ "valid_to": null, "event_time": null, "version": 1, "sources": ["session-01"], "score": 0.8,
+ "score_components": {"relevance": 1.0, "importance": 0.5, "recency": 1.0, "access": 0.0},
+ "routes": ["vector", "lexical", "structure"]}], "used_tokens": 500,
+ "token_budget": 1000, "budget_method": "conservative_utf8_bytes_not_model_tokens",
+ "embedding_backend": "lexical_hash_not_semantic", "ann": {"exact_fallback": true},
+ "latency_ms": 1.2, "candidate_count": 1, "index_version": 1}
+```
+
+上述数字只是结构示例，不是实验结果。未向构造器或本次查询配置tokenizer时，`used_tokens`按UTF-8字节代理计数，须结合`budget_method`解读；有真实tokenizer时才是模型token数。`record_access=False` 保证测试查询不增加持久序号。`snapshot()` 返回不可变 `Snapshot(seq,index_version,memories,events,archive_cache)`；向 `query(snapshot=...)` 传入它可固定历史读取视图。
+
+## 生命周期与诊断
+
+- `maintain(user_id,session_id, *, max_active=200,half_life_days=30,idle_days=30,enable_time=True,enable_capacity=True,enable_conflict=True,now=None,lru_k=2,consolidate=False,summary_min=3,topic=None,shared=False,summary_max_chars=400)`：只维护完全匹配的分区，返回归档 IDs、摘要 IDs、活跃数量、`unsatisfied_budget` 与摘要方法。
+- `restore(memory_id,user_id,session_id, *, now=None)`：恢复压缩原文的原状态；原状态是被替代项时仍为被替代，不重新作为当前事实。
+- `delete(memory_id,user_id,session_id)`：删除本条和依赖摘要，并压缩当前持久层；旧在途快照仍可完成读取。
+- `timeline(user_id,session_id,memory_id=None)`：按可见作用域返回生命周期事件，默认最多保留 10000 条；事件不包含原文。
+- `list_memories(user_id,session_id,include_archived=True)`：返回当前可见元数据。
+- `stats()`：返回 `seq/index_version/count/active/statuses/bytes_by_type/active_content_bytes/index_ids/embedding_backend/recovery_seconds`。
+- `checkpoint()`：刷盘并压缩当前状态，返回 `seq/memories`；`close()` 会建立检查点并释放写锁。
+
+## 故障注入
+
+仅在专门测试子进程中设置环境变量 `MEMORY_SYSTEM_CRASH_AT`：
+
+`after_wal_fsync`、`after_segment_fsync`、`after_publish`、`checkpoint_before_replace`、`checkpoint_after_replace`。
+
+命中后 `os._exit(77)`，不会执行清理函数。每个进程自行将收到的写入确认记到独立 ACK 文件，恢复后逐项核对，不把已开始但未确认的请求当作丢失。以上确定点测试需另配随机时刻强制终止实验，后者由阶段04脚本实施。

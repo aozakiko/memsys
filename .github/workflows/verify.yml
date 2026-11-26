@@ -1,0 +1,21 @@
+name: Verify
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  offline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install './阶段03_系统实现[test]' numpy tokenizers
+      - run: python -m pytest -q
+        working-directory: 阶段03_系统实现
+      - run: python '阶段04_实验评测/v2/generate_dataset_v2.py'
+      - run: python -m pytest -q '阶段04_实验评测/v2/test_protocol_v2.py' -k 'not public_annotation'
+      - run: python '阶段04_实验评测/v3/run_atomic_recovery.py' --random-trials 3 --output "$RUNNER_TEMP/atomic-recovery.json"

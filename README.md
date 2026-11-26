@@ -1,0 +1,31 @@
+# 面向智能体的长期记忆存储系统
+
+毕业设计的代码仓库。系统实现段式文件、预写日志、检查点、单写者和快照读，以及记忆写入、混合检索、归档和时间线演示。默认离线，使用规则抽取、字符哈希向量与 BM25；本地 BGE、Qwen 和对应的分词器可选。当前第三轮补充独立事件时间和单轮写入事务，作为工程预研验证。
+
+## 运行
+
+需要 Python 3.11 或更新版本。默认演示不需要额外依赖。
+
+```powershell
+cd '阶段03_系统实现'
+python -X utf8 -m memory_system --data demo_data demo
+python -X utf8 -m memory_system --data demo_data serve --port 8765
+```
+
+在浏览器打开 `http://127.0.0.1:8765`。服务只在回环地址运行，用户和会话字段用于演示隔离，没有用户认证。真实模型配置和 API 见[实现说明](阶段03_系统实现/README.md)。
+
+## 验证和复现
+
+从仓库根目录执行：
+
+```powershell
+python -m pip install './阶段03_系统实现[test]' numpy tokenizers
+python -m pytest -q '阶段03_系统实现/tests'
+python '阶段04_实验评测/v3/run_atomic_recovery.py' --seed 20261126 --random-trials 12 --output atomic-recovery-repeat.json
+```
+
+故障注入使用合成记忆和临时目录。第二轮[评测脚本](阶段04_实验评测/v2/README.md)保留在同一目录结构下；原始数据、私有标签、已生成结果和冻结版本留在本地工作区。第三轮记忆包增加时间字段，预算和排名比较需按版本分别报告。
+
+## 代码同步
+
+`main` 是阶段验收后的代码分支。先运行相关测试，用 `git status` 和 `git diff --cached` 检查将要提交的内容，提交后运行 `powershell -ExecutionPolicy Bypass -File scripts/sync-code.ps1`。脚本通过普通推送更新 `main`，然后核对远端提交号；遇到远端更新时应先合并或变基。无需上传模型、对话数据、学校材料、论文或凭据。
