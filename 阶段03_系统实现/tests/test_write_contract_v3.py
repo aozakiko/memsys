@@ -69,6 +69,23 @@ def test_same_episode_on_distinct_days_is_not_a_duplicate(tmp_path):
         assert result["memory"]["event_time"] == events[first["id"]]
 
 
+@pytest.mark.parametrize("correction", [False, True])
+def test_disjoint_facts_touching_epoch_do_not_conflict(tmp_path, correction):
+    with MemoryStore(tmp_path) as store:
+        old = store.write("u", "s", "East campus", predicate="campus", object="East",
+                          valid_from=-10, valid_to=0, now=-10)
+        new = store.write("u", "s", "West campus", predicate="campus", object="West",
+                          valid_from=0, now=1, correction=correction)
+        assert new["action"] == "inserted"
+        assert new["memory"]["replaces"] == ()
+        assert store.snapshot().memories[old["id"]].status == "active"
+
+        for instant, expected in ((-1, old["id"]), (0, new["id"])):
+            result = store.query("u", "s", "campus", as_of=instant, now=1,
+                                 token_budget=4000, record_access=False)
+            assert [row["id"] for row in result["memories"]] == [expected]
+
+
 def test_legacy_checkpoint_and_compressed_archive_leave_time_unknown(tmp_path):
     with MemoryStore(tmp_path) as store:
         mid = store.write("u", "s", "legacy review", kind="episode", valid_from="2026-11-01", now=NOW)["id"]

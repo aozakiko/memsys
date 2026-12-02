@@ -407,7 +407,9 @@ class MemoryStore:
 
     @staticmethod
     def _overlap(a,b):
-        return max(a.valid_from,b.valid_from)<min(a.valid_to or math.inf,b.valid_to or math.inf)
+        a_end = math.inf if a.valid_to is None else a.valid_to
+        b_end = math.inf if b.valid_to is None else b.valid_to
+        return max(a.valid_from, b.valid_from) < min(a_end, b_end)
 
     @staticmethod
     def _event(memory,kind,now,**detail):
