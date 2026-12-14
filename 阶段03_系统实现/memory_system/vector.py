@@ -222,6 +222,39 @@ class LSHIndex:
                         "python_tie_refinements":tie_refinements}
 
 
+class HNSWIndex:
+    """Read-only graph over the vectors visible in one session snapshot."""
+    def __init__(self, vectors, m=16, ef_construction=100, ef_search=64):
+        import faiss
+        import numpy as np
+        self.vectors = vectors
+        self.keys = list(vectors)
+        self.params = dict(m=m, ef_construction=ef_construction, ef_search=ef_search)
+        self.graph = None
+        if vectors:
+            data = np.asarray(list(vectors.values()), dtype="float32")
+            self.graph = faiss.IndexHNSWFlat(data.shape[1], m, faiss.METRIC_INNER_PRODUCT)
+            self.graph.hnsw.efConstruction = ef_construction
+            self.graph.hnsw.efSearch = ef_search
+            self.graph.add(data)
+
+    def search(self, vector, allowed, count=40, exact_fallback=True):
+        import numpy as np
+        limit = min(count, len(allowed))
+        candidates = []
+        if self.graph is not None and limit > 0:
+            # Filter by the query's effective time before any result leaves this index.
+            width = min(len(self.keys), max(count, self.params["ef_search"]))
+            _, positions = self.graph.search(np.asarray([vector], dtype="float32"), width)
+            candidates = [self.keys[i] for i in positions[0] if i >= 0 and self.keys[i] in allowed]
+        fallback = exact_fallback and len(candidates) < limit
+        if fallback:
+            candidates = allowed.intersection(self.vectors)
+        scores = [(key, max(0.0, cosine(vector, self.vectors[key]))) for key in candidates]
+        return sorted(scores, key=lambda pair: (-pair[1], pair[0]))[:limit], {
+            "backend":"faiss_hnsw", "candidates":len(candidates), "exact_fallback":fallback, **self.params}
+
+
 def token_cost(value, tokenizer=None):
     text = value if isinstance(value,str) else json.dumps(value,ensure_ascii=False,sort_keys=True)
     if tokenizer is not None:

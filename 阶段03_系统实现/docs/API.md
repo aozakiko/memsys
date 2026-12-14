@@ -1,5 +1,9 @@
 # 核心 API 与实验接口
 
+构造器可选 `ann_backend="hnsw", hnsw_m=16, ef_construction=100, ef_search=64`，对应命令行 `--ann-backend hnsw --hnsw-m 16 --ef-construction 100 --ef-search 64`，安装方式见 [V7](../../阶段04_实验评测/v7/README.md)。默认仍为 LSH。Faiss 图按快照、用户和会话在内存中重建，采用单位向量内积；M 控制连接规模，ef_construction 与 ef_search 分别控制建图和查询的搜索宽度。服务先取最多 max(candidate_count, ef_search) 个候选，再按可见区间过滤；候选不足且 exact_fallback=True 时，在可见集合内精确打分。查询返回 ann.backend、candidates、exact_fallback 和三个图参数。
+
+校园助手可注入 `from memory_system.course import StudyExtractor, history_at`，使用 `MemoryStore(path, extractor=StudyExtractor())`。同一进程、同一会话内，先写入选课或返回课程的表述，再写入含完整日期的实验通知。通知时间标记版本起点，提交日期作为客体与事件时间。带“第几次”的实验以限定条件区分。查历史时将带时区的 ISO 时间传给 `as_of=history_at(question, now)`，函数按东八区解析明确的记录日期，最晚取当前时间。
+
 第二轮补充（2026-11-26）：`MemoryStore`增加`embedder`对象注入、`vector_backend='transformers'`及`embedding_model_path`、`lexical_backend='bm25'|'overlap'`、`default_tokenizer`。默认字面后端现为真实BM25，旧结果用overlap，不将两版分数混用。新增`precompute_embeddings(texts)`只做文档向量批量预计算，不创建持久记录。查询若配置编码器的`encode_query`会使用查询入口，与文档缓存分离；返回新增`tokenizer`和`lexical`诊断。
 
 `write(...,uncertain=True)`将新候选放入pending且不替代/去重已确认事实；`ingest`对抽取器的不确定标志或confidence<0.5执行相同确定性准入规则。默认规则相对时间以UTC+08:00锚定，只覆盖有限语法，复杂指代和时间不能据此声称已解决。神经抽取器使用原文作证据，并只对当前客体所属子句做否定规范化。

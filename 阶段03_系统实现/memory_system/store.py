@@ -23,7 +23,7 @@ import uuid
 import zlib
 
 from .extraction import RuleExtractor
-from .vector import HashEmbedding, LocalEmbedding, LSHIndex, cosine, token_cost, tokenize
+from .vector import HashEmbedding, LocalEmbedding, LSHIndex, HNSWIndex, cosine, token_cost, tokenize
 from .lexical import BM25Index
 from .temporal import ValidityIndex
 from .consolidation import supported_summary
@@ -178,7 +178,16 @@ class MemoryStore:
                  vector_backend="hash",embedding_url=None,embedding_model="bge-m3",
                  extractor=None,summarizer=None,clock=None,lsh_tables=4,lsh_bits=10,event_limit=10000,
                  multi_value_predicates=None,embedder=None,embedding_model_path=None,
-                 lexical_backend="bm25",default_tokenizer=None):
+                 lexical_backend="bm25",default_tokenizer=None,ann_backend="lsh",
+                 hnsw_m=16,ef_construction=100,ef_search=64):
+        if ann_backend not in {"lsh","hnsw"}:
+            raise ValueError("ann_backend must be lsh or hnsw")
+        if ann_backend=="hnsw":
+            if any(type(v) is not int or v<1 for v in (hnsw_m,ef_construction,ef_search)) or not 2<=hnsw_m<=512:
+                raise ValueError("HNSW requires 2 <= M <= 512 and positive integer ef parameters")
+            import faiss  # Check optional dependency before taking the writer lock.
+        self.ann_backend=ann_backend
+        self.hnsw_params=(hnsw_m,ef_construction,ef_search)
         if lexical_backend not in {"bm25","overlap"}:
             raise ValueError("lexical_backend must be bm25 or overlap")
         if embedder is None:
@@ -599,6 +608,11 @@ class MemoryStore:
                 self._lexical_cache={key:BM25Index(docs)}
             return self._lexical_cache[key]
 
+    def _build_index(self,vectors):
+        if self.ann_backend=="hnsw":
+            return HNSWIndex(vectors,*self.hnsw_params)
+        return LSHIndex(vectors,self.lsh_tables,self.lsh_bits)
+
     def _get_index(self,state,user_id,session_id):
         key=(state._index_identity,user_id,session_id)
         with self._index_mutex:
@@ -606,7 +620,7 @@ class MemoryStore:
                 vectors={m.id:(m.embedding if m.embedding and m.embedding_backend==self.embedder.name else self._vector(m.content))
                          for m in state.memories.values()
                          if self._accessible(m,user_id,session_id) and m.status in {"active","superseded"}}
-                index=LSHIndex(vectors,self.lsh_tables,self.lsh_bits)
+                index=self._build_index(vectors)
                 self._index_cache={key:index} # Bound derived cache generations.
             return self._index_cache[key]
 
@@ -681,7 +695,7 @@ class MemoryStore:
                     original=self._materialize(m,state)
                     vectors[key]=(original.embedding if original.embedding_backend==self.embedder.name
                                   and original.embedding else self._vector(original.content))
-            index=LSHIndex(vectors,self.lsh_tables,self.lsh_bits)
+            index=self._build_index(vectors)
         query_vector=self._vector(text,query=True)
         semantic_scores={};lexical_scores={};structure_scores={};diagnostics={}
         if enable_semantic:

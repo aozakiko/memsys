@@ -16,6 +16,10 @@ def main(argv=None):
     parser.add_argument("--generator-path",help="Existing local causal safetensors model folder")
     parser.add_argument("--model-extraction",action="store_true",help="Use the explicit local generator for extraction")
     parser.add_argument("--lexical-backend",choices=["bm25","overlap"],default="bm25")
+    parser.add_argument("--ann-backend",choices=["lsh","hnsw"],default="lsh")
+    parser.add_argument("--hnsw-m",type=int,default=16)
+    parser.add_argument("--ef-construction",type=int,default=100)
+    parser.add_argument("--ef-search",type=int,default=64)
     sub=parser.add_subparsers(dest="command",required=True)
     for name in ["write","query","answer","list","timeline","maintain","demo"]:
         p=sub.add_parser(name)
@@ -38,7 +42,9 @@ def main(argv=None):
     p=sub.add_parser("serve");p.add_argument("--port",type=int,default=8765)
     args=parser.parse_args(argv)
     options=dict(vector_backend=args.embedding,embedding_model=args.embedding_model,
-                 embedding_model_path=args.embedding_path,lexical_backend=args.lexical_backend)
+                 embedding_model_path=args.embedding_path,lexical_backend=args.lexical_backend,
+                 ann_backend=args.ann_backend,hnsw_m=args.hnsw_m,
+                 ef_construction=args.ef_construction,ef_search=args.ef_search)
     if args.tokenizer_path:
         from .tokenization import HuggingFaceTokenizer
         options['default_tokenizer']=HuggingFaceTokenizer(args.tokenizer_path)

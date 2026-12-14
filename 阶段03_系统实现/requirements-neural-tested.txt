@@ -5,3 +5,4 @@ transformers==4.57.3
 tokenizers==0.22.2
 numpy==2.4.2
 safetensors==0.7.0
+faiss-cpu==1.16.1

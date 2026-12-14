@@ -20,6 +20,8 @@ python -X utf8 -m memory_system --data demo_data serve --port 8765
 
 [第 11 周数据与标注](阶段04_实验评测/v6/README.md)提供校园对话、LongMemEval 和 LoCoMo 的冻结清单生成、回放和标签校验。开发集回放从原始对话调用存储服务。
 
+[第 12–13 周对照实验](阶段04_实验评测/v7/README.md)提供 Faiss HNSW 选参、校园回放、公开证据检索、遗忘与权重对照、短答案生成及逐题核验入口。安装 `.[hnsw]` 可在服务中选择 HNSW。
+
 从仓库根目录执行：
 
 ```powershell
