@@ -60,3 +60,25 @@ def test_deadline_question_keeps_original_evidence_and_current_fact(tmp_path):
         assert confirmed["action"] == "updated"
         assert confirmed["memory"]["object"] == "2027-04-09"
         assert confirmed["memory"]["content"] == notice
+
+
+def test_deadline_replacement_across_clauses_preserves_scope(tmp_path):
+    with MemoryStore(tmp_path, extractor=StudyExtractor()) as s:
+        def say(t):
+            s.ingest("u", "a", "我在修编译原理。")
+            return s.ingest("u", "a", t)["results"]
+
+        first = say("第三次实验截止日是2027-05-08。")[0]["id"]
+        for text in ("第三次实验没有改到2027-05-12交。",
+                     "第三次实验的提交日改到2027-05-12了吗",
+                     "第三次实验提交窗口从2027-05-08到2027-05-12。",
+                     "第三次实验原定2027-05-08交，第四次实验改到2027-05-12交。"):
+            say(text)
+            assert s.snapshot().memories[first].status == "active"
+        notice = "第三次实验原定于2027年5月8日提交，现推至2027-05-12。"
+        change, = say(notice)
+        assert change["action"] == "updated"
+        assert change["memory"]["content"] == notice
+        assert change["memory"]["object"] == "2027-05-12"
+        assert change["memory"]["condition"] == "第三次"
+        assert first in change["memory"]["replaces"]
