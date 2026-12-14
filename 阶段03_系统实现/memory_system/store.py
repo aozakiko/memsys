@@ -26,6 +26,7 @@ from .extraction import RuleExtractor
 from .vector import HashEmbedding, LocalEmbedding, LSHIndex, cosine, token_cost, tokenize
 from .lexical import BM25Index
 from .temporal import ValidityIndex
+from .consolidation import supported_summary
 
 
 class StorageCorruption(RuntimeError):
@@ -772,6 +773,7 @@ class MemoryStore:
                   "predicate":m.predicate,"object":m.object,"valid_from":iso(m.valid_from),
                   "valid_to":iso(m.valid_to),"version":m.version,"sources":list(m.sources),
                   "negated":m.negated,"event_time":iso(m.event_time),
+                  **({"summary_of":list(m.summary_of)} if m.summary_of else {}),
                   "score":round(score,8),"score_components":{"relevance":components[0],
                      "importance":components[1],"recency":components[2],"access":components[3]},
                   "routes":[name for name,mapping in [("vector",semantic_scores),("lexical",lexical_scores),
@@ -847,14 +849,18 @@ class MemoryStore:
 
     def maintain(self,user_id,session_id,*,max_active=200,half_life_days=30,idle_days=30,
                  enable_time=True,enable_capacity=True,enable_conflict=True,now=None,
-                 lru_k=2,consolidate=False,summary_min=3,topic=None,shared=False,summary_max_chars=400):
+                 lru_k=2,consolidate=False,summary_min=3,topic=None,shared=False,summary_max_chars=400,
+                 summary_trigger_tokens=None):
         if max_active<0:raise ValueError("max_active must be non-negative")
         if lru_k not in {1,2}:raise ValueError("This prototype retains two accesses; lru_k must be 1 or 2")
+        if consolidate and (summary_min<1 or summary_max_chars<1 or
+                            (summary_trigger_tokens is not None and summary_trigger_tokens<1)):
+            raise ValueError("Summary thresholds and budgets must be positive")
         now=stamp(now,default=self.clock())
         with self._mutex:
             partition=[m for m in self._state.memories.values()
                        if self._same_partition(m,user_id,session_id,shared)]
-            changes=[];events=[];targets={};summaries=[]
+            changes=[];events=[];targets={};summaries=[];summary_checks=[]
             if enable_conflict:
                 for m in partition:
                     if m.status=="superseded" and not m.protected:targets[m.id]=(m,"conflict_superseded")
@@ -866,29 +872,39 @@ class MemoryStore:
             if consolidate:
                 groups=defaultdict(list)
                 for m in partition:
-                    if m.kind=="episode" and m.status=="active" and not m.protected and (topic is None or m.topic==topic):
-                        groups[m.topic or "一般经历"].append(m)
-                for group,items in groups.items():
-                    if len(items)<summary_min:continue
-                    # Extractive, provenance-preserving baseline; no fabricated
-                    # generative summary or unsupported factual abstraction.
-                    fragments=list(dict.fromkeys(re.split(r"[。！？]",m.content)[0] for m in
-                                                 sorted(items,key=lambda m:(-m.importance,m.created_at))))
-                    if self.summarizer is not None:
-                        summary_text=str(self.summarizer([m.public() for m in items]))
-                        if not summary_text.strip():raise ValueError("Empty summary")
-                    else:
-                        summary_text="；".join(fragments)[:max(1,int(summary_max_chars))]
+                    if (m.kind=="episode" and m.status=="active" and not m.protected
+                        and m.valid_from<=now and (m.valid_to is None or now<m.valid_to)
+                        and (m.event_time is None or m.event_time<=now) and (topic is None or m.topic==topic)):
+                        groups[(m.topic or "一般经历",m.valid_to,m.condition,m.negated)].append(m)
+                for (group,until,condition,negated),items in groups.items():
+                    source_cost=sum(token_cost(m.content,self.default_tokenizer) for m in items)
+                    if len(items)<2 or (len(items)<summary_min and
+                        (summary_trigger_tokens is None or source_cost<summary_trigger_tokens)):
+                        continue
+                    items.sort(key=lambda m:(m.event_time if m.event_time is not None else m.created_at,m.id))
+                    texts=[m.content if m.event_time is None else f"事件时间 {iso(m.event_time)}：{m.content}" for m in items]
+                    proposed=self.summarizer([m.public() for m in items]) if self.summarizer else None
+                    if self.summarizer and not isinstance(proposed,str):
+                        raise ValueError("Expected summary text")
+                    summary_text,reason=supported_summary(texts,summary_max_chars,proposed)
+                    summary_checks.append({"topic":group,"source_ids":[m.id for m in items],"source_cost":source_cost,
+                                           "status":reason or "accepted"})
+                    if reason:
+                        continue
+                    visible_from=max(max(m.valid_from,m.event_time if m.event_time is not None else m.valid_from)
+                                     for m in items)
                     summary=Memory(id=uuid.uuid4().hex,user_id=user_id,session_id=session_id,shared=shared,
                         kind="summary",subject=user_id,predicate="主题摘要",object=group,content=summary_text,
-                        valid_from=min(m.valid_from for m in items),valid_to=None,created_at=now,updated_at=now,
+                        valid_from=visible_from,valid_to=until,condition=condition,negated=negated,
+                        created_at=now,updated_at=now,
                         last_access_at=now,importance=max(m.importance for m in items),topic=group,
                         sources=tuple(dict.fromkeys(s for m in items for s in m.sources)),
                         summary_of=tuple(m.id for m in items))
                     summary=replace(summary,embedding=self._vector(summary_text),embedding_backend=self.embedder.name)
-                    summaries.append(summary);events.append(self._event(summary,"extractive_consolidation",now))
-                    for m in items:targets[m.id]=(m,"consolidated_extractively")
-            active=[m for m in partition if m.status=="active" and m.id not in targets]+summaries
+                    summaries.append((summary,summary_checks[-1]))
+                    for m in items:targets[m.id]=(m,"consolidated")
+            active=[m for m in partition if m.status=="active" and m.id not in targets]
+            active.extend(summary for summary,_ in summaries)
             if enable_capacity:
                 # Cold entries have fewer than K accesses; otherwise use the
                 # Kth-last access rather than a single accidental recent hit.
@@ -898,18 +914,28 @@ class MemoryStore:
                 removable=sorted((m for m in active if not m.protected),key=utility)
                 excess=max(0,len(active)-max_active)
                 for m in removable[:excess]:targets[m.id]=(m,"capacity_lru_k")
+            retained_summaries=[]
+            for summary,check in summaries:
+                if targets.pop(summary.id,None) is not None:
+                    check["status"]="capacity"
+                    for source_id in summary.summary_of:
+                        source,_=targets[source_id]
+                        targets[source_id]=(source,"capacity_lru_k")
+                else:
+                    retained_summaries.append(summary)
+                    events.append(self._event(summary,"consolidated",now))
             for memory,reason in targets.values():
                 archived,event=self._archive(memory,reason,now)
                 changes.append(archived);events.append(event)
-            target_ids=set(targets)
-            changes.extend(m for m in summaries if m.id not in target_ids)
+            changes.extend(retained_summaries)
             seq=self._commit(changes,events) if changes else self._state.seq
             remaining=sum(1 for m in self._state.memories.values() if self._same_partition(m,user_id,session_id,shared) and m.status=="active")
             return {"seq":seq,"archived":len(targets),"archived_ids":list(targets),
-                    "summaries":[m.id for m in summaries],"active_remaining":remaining,
+                    "summaries":[m.id for m in retained_summaries],"active_remaining":remaining,
                     "unsatisfied_budget":max(0,remaining-max_active),"protected_not_evicted":True,
-                    "summary_method":"provided_summarizer_requires_evaluation" if self.summarizer else
-                        "bounded_extractive_baseline_no_claim_of_semantic_fidelity"}
+                    "summary_method":"validated_excerpts" if self.summarizer else "episode_excerpt_deduplication",
+                    "summary_cost_unit":"tokens" if self.default_tokenizer else "utf8_bytes",
+                    "summary_checks":summary_checks}
 
     def restore(self,memory_id,user_id,session_id,*,now=None):
         with self._mutex:

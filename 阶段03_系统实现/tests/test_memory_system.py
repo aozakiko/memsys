@@ -136,14 +136,68 @@ def test_extract_summary_provenance_and_delete(tmp_path):
     with MemoryStore(tmp_path) as store:
         ids=[]
         for i in range(4):
-            ids.append(store.write("u","s",f"练习第{i}章。详细过程"*10,kind="episode",topic="数据库",
+            ids.append(store.write("u","s","完成练习。第3章周四交。",kind="episode",topic="数据库",
+                                   deduplicate=False,
                                    valid_from="2026-01-01",object=str(i))["id"])
         out=store.maintain("u","s",consolidate=True,max_active=99,enable_time=False,summary_max_chars=25)
         summary=store.snapshot().memories[out["summaries"][0]]
         assert len(summary.content)<=25 and set(summary.summary_of)==set(ids)
+        assert summary.content=="完成练习。第3章周四交。"
         store.delete(ids[0],"u","s")
         assert summary.id not in store.snapshot().memories
         assert ids[0] not in store.snapshot().memories
+
+
+def test_summary_budget_preserves_originals_and_source_dates(tmp_path):
+    with MemoryStore(tmp_path,clock=lambda:at("2026-03-20")) as store:
+        first=store.write("u","s","完成复习。考试在4月12日，暂不开放补考。",
+                          kind="episode",topic="数据库",valid_from="2026-03-01",event_time="2026-03-02")
+        second=store.write("u","s","核对地点。补考申请地点A302。",kind="episode",topic="数据库",
+                           valid_from="2026-03-10",event_time="2026-03-11")
+        options=dict(consolidate=True,enable_time=False,enable_capacity=False,summary_min=3,summary_trigger_tokens=1)
+        rejected=store.maintain("u","s",summary_max_chars=25,**options)
+        assert rejected["summary_checks"][0]["status"]=="character_budget"
+        assert rejected["seq"]==second["seq"]
+        assert all(store.snapshot().memories[mid].status=="active" for mid in (first["id"],second["id"]))
+        accepted=store.maintain("u","s",summary_max_chars=300,**options)
+        summary=store.snapshot().memories[accepted["summaries"][0]]
+        assert summary.valid_from==at("2026-03-11")
+        assert "4月12日，暂不开放补考" in summary.content and "A302" in summary.content
+        earlier=store.query("u","s","补考",as_of="2026-03-05",include_archived=True,record_access=False)
+        assert [m["id"] for m in earlier["memories"]]==[first["id"]]
+    with MemoryStore(tmp_path) as store:
+        assert store.snapshot().memories[summary.id]==summary
+        restored=store.restore(second["id"],"u","s")
+        assert restored["memory"]["content"]=="核对地点。补考申请地点A302。"
+
+
+def test_summary_preserves_conditions_and_checks_proposed_text(tmp_path):
+    with MemoryStore(tmp_path,clock=lambda:at("2026-03-20"),
+                     summarizer=lambda items: "提前到4月10日。") as store:
+        for i in range(3):
+            store.write("u","s","复习结束。原定4月12日。",kind="episode",topic="数据库",
+                        condition="仅实验班" if i==2 else "普通班",valid_from="2026-03-01",
+                        valid_to="2026-04-13",deduplicate=False)
+        result=store.maintain("u","s",consolidate=True,summary_min=2,enable_time=False)
+        assert [(x["status"],len(x["source_ids"])) for x in result["summary_checks"]]==[("excerpt_coverage",2)]
+        assert not result["archived_ids"] and store.stats()["active"]==3
+        store.summarizer=None
+        result=store.maintain("u","s",consolidate=True,summary_min=2,enable_time=False)
+        summary=store.snapshot().memories[result["summaries"][0]]
+        assert (summary.condition,summary.valid_to)==("普通班",at("2026-04-13"))
+
+
+def test_capacity_archives_originals_without_publishing_discarded_summary(tmp_path):
+    with MemoryStore(tmp_path,clock=lambda:at("2026-03-20")) as store:
+        originals=[
+            store.write("u","s",f"练习完成。第{i}章已提交。",kind="episode",topic="数据库",valid_from="2026-03-01")
+            for i in range(2)
+        ]
+        result=store.maintain("u","s",max_active=0,consolidate=True,summary_min=2,enable_time=False)
+        assert result["summary_checks"][0]["status"]=="capacity"
+        assert result["summaries"]==[] and result["active_remaining"]==0
+        assert set(result["archived_ids"])=={record["id"] for record in originals}
+        assert all(event["event"]!="consolidated" for event in store.timeline("u","s"))
 
 
 def test_snapshot_reader_does_not_see_half_update(tmp_path):

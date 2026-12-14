@@ -22,3 +22,4 @@ jobs:
       - run: python '阶段04_实验评测/v4/run_temporal_benchmark.py' --sizes 100 --queries 3 --warmup 1 --output "$RUNNER_TEMP/temporal-smoke"
       - run: python '阶段04_实验评测/v4/verify_temporal_benchmark.py' "$RUNNER_TEMP/temporal-smoke"
       - run: python '阶段04_实验评测/v3/run_atomic_recovery.py' --random-trials 3 --output "$RUNNER_TEMP/atomic-recovery.json"
+      - run: python '阶段04_实验评测/v5/run_consolidation.py' --groups 3 --output "$RUNNER_TEMP/consolidation.json"

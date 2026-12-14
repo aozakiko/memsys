@@ -28,7 +28,12 @@ def main(argv=None):
         if name in {"query","answer"}:
             p.add_argument("--budget",type=int,default=4000)
             p.add_argument("--as-of")
-        if name=="maintain":p.add_argument("--max-active",type=int,default=10)
+        if name=="maintain":
+            p.add_argument("--max-active",type=int,default=10)
+            p.add_argument("--consolidate",action="store_true")
+            p.add_argument("--summary-min",type=int,default=3)
+            p.add_argument("--summary-max-chars",type=int,default=400)
+            p.add_argument("--summary-trigger-tokens",type=int)
     sub.add_parser("stats")
     p=sub.add_parser("serve");p.add_argument("--port",type=int,default=8765)
     args=parser.parse_args(argv)
@@ -61,7 +66,10 @@ def main(argv=None):
             result=qa.answer(store,args.user,args.session,args.text,memory_budget=args.budget,as_of=args.as_of)
         elif args.command=="list":result=store.list_memories(args.user,args.session)
         elif args.command=="timeline":result=store.timeline(args.user,args.session)
-        elif args.command=="maintain":result=store.maintain(args.user,args.session,max_active=args.max_active)
+        elif args.command=="maintain":
+            result=store.maintain(args.user,args.session,max_active=args.max_active,consolidate=args.consolidate,
+                                  summary_min=args.summary_min,summary_max_chars=args.summary_max_chars,
+                                  summary_trigger_tokens=args.summary_trigger_tokens)
         elif args.command=="stats":result=store.stats()
         elif args.command=="demo":result=seed_demo(store,args.user,args.session)
         print(json.dumps(result,ensure_ascii=False,indent=2))

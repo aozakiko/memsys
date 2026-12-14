@@ -55,7 +55,7 @@ with MemoryStore('run_data', checkpoint_every=64, segment_bytes=2_000_000) as st
 
 ## 生命周期与诊断
 
-- `maintain(user_id,session_id, *, max_active=200,half_life_days=30,idle_days=30,enable_time=True,enable_capacity=True,enable_conflict=True,now=None,lru_k=2,consolidate=False,summary_min=3,topic=None,shared=False,summary_max_chars=400)`：只维护完全匹配的分区，返回归档 IDs、摘要 IDs、活跃数量、`unsatisfied_budget` 与摘要方法。
+- `maintain(user_id,session_id, *, max_active=200,half_life_days=30,idle_days=30,enable_time=True,enable_capacity=True,enable_conflict=True,now=None,lru_k=2,consolidate=False,summary_min=3,topic=None,shared=False,summary_max_chars=400,summary_trigger_tokens=None)`：按分区维护记忆。每组至少两条合格情节，条数达到 `summary_min` 或正文开销达到 `summary_trigger_tokens` 时尝试合并。正文开销的单位见 `summary_cost_unit`，配置分词器时使用词元，否则使用 UTF-8 字节数。完整摘录超过 `summary_max_chars` 时，由其他已启用的遗忘规则继续处理原记录。结果包含归档 ID、摘要 ID、活跃数量、容量差额及各组的 `summary_checks`。检索包中摘要的 `summary_of` 可追溯至原记录。
 - `restore(memory_id,user_id,session_id, *, now=None)`：恢复压缩原文的原状态；原状态是被替代项时仍为被替代，不重新作为当前事实。
 - `delete(memory_id,user_id,session_id)`：删除本条和依赖摘要，并压缩当前持久层；旧在途快照仍可完成读取。
 - `timeline(user_id,session_id,memory_id=None)`：按可见作用域返回生命周期事件，默认最多保留 10000 条；事件不包含原文。
