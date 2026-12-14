@@ -223,6 +223,7 @@ class MemoryStore:
         self._vector_cache={}
         self._index_cache={}
         self._lexical_cache={}
+        self._entity_cache={}
         self._temporal_cache=OrderedDict()
         self._write_lookup=defaultdict(set)
         self._working=defaultdict(lambda:deque(maxlen=32))
@@ -477,7 +478,9 @@ class MemoryStore:
         start,end=memory.valid_from,memory.valid_to
         obj=normalize(memory.object)
         uncertain=memory.status=="pending"
-        existing=[m for m in aligned if m.status=="active"]
+        # A scheduled replacement can leave its predecessor valid for days.
+        existing=[m for m in aligned if m.status=="active" or
+                  (m.status=="superseded" and m.valid_to is not None and m.valid_to>created)]
         if deduplicate and not uncertain:
             for old in existing:
                 if old.negated!=memory.negated:continue
@@ -598,6 +601,42 @@ class MemoryStore:
                 self._vector_cache[(self.embedder.name,False,hashlib.sha256(text.encode("utf-8")).hexdigest())]=tuple(vector)
         return {"documents":len(unique),"encoded":len(missing),"embedding_backend":self.embedder.name}
 
+    def _structure_scores(self,state,user_id,session_id,include_archived,records,text,entity,hops):
+        # Bound the cache to one scope. Edges only store immutable IDs and endpoints.
+        key=(state._index_identity,user_id,session_id,include_archived)
+        with self._index_mutex:
+            if key not in self._entity_cache:
+                edges=defaultdict(list)
+                for m in state.memories.values():
+                    if m.kind not in {"fact","summary"} or not self._accessible(m,user_id,session_id):
+                        continue
+                    if m.status=="archived" and include_archived:
+                        m=self._materialize(m,state)
+                    if m.status not in {"active","superseded"}:
+                        continue
+                    a,b=normalize(m.subject),normalize(m.object)
+                    if a and b:
+                        edges[a].append((m.id,b))
+                        if a!=b:edges[b].append((m.id,a))
+                self._entity_cache={key:dict(edges)}
+            edges=self._entity_cache[key]
+        query=normalize(text)
+        frontier={normalize(entity)} if entity else {x for x in edges if x in query}
+        visited=set(frontier)
+        scores={}
+        for depth in range(min(2,int(hops))):
+            following=set()
+            for source in frontier:
+                for mid,target in edges.get(source,()):
+                    # Filter before expanding: expired edges cannot bridge two visible nodes.
+                    if mid in records:
+                        scores.setdefault(mid,1/(depth+1))
+                        following.add(target)
+            frontier=following-visited
+            if not frontier:break
+            visited.update(frontier)
+        return scores
+
     def _get_lexical_index(self,state,user_id,session_id,include_archived=False):
         key=(state._index_identity,user_id,session_id,bool(include_archived))
         with self._index_mutex:
@@ -681,10 +720,10 @@ class MemoryStore:
         if temporal_backend not in {"indexed","scan"}:raise ValueError("temporal_backend must be indexed or scan")
         weights=tuple(w/sum(weights) for w in weights)
         state=snapshot or self.snapshot(include_archived=include_archived) # Captured once for the entire query.
-        instant=stamp(as_of,default=self.clock())
         now=stamp(now,default=self.clock())
+        instant=stamp(as_of,default=now)
         eligibility_started=time.perf_counter()
-        records=self._eligible_records(state,user_id,session_id,instant,as_of is not None,include_archived,temporal_backend)
+        records=self._eligible_records(state,user_id,session_id,instant,True,include_archived,temporal_backend)
         temporal_diagnostics={"backend":temporal_backend,"eligible_records":len(records),
                               "latency_ms":(time.perf_counter()-eligibility_started)*1000}
         index=self._get_index(state,user_id,session_id)
@@ -718,22 +757,8 @@ class MemoryStore:
                     lexical_scores[key]=sum(min(2,terms[t]) for t in overlap)/(2*max(1,len(query_terms)))
             lexical_scores=dict(sorted(lexical_scores.items(),key=lambda p:(-p[1],p[0]))[:candidate_count])
         if enable_structure:
-            seeds={normalize(entity)} if entity else set()
-            if not seeds:
-                for m in records.values():
-                    for candidate in (m.subject,m.object):
-                        c=normalize(candidate)
-                        if c and c in normalize(text):seeds.add(c)
-            frontier=seeds;visited=set(seeds)
-            for depth in range(max(0,min(2,int(hops)))):
-                next_frontier=set()
-                for key,m in records.items():
-                    if m.kind not in {"fact","summary"}:continue
-                    source,target=normalize(m.subject),normalize(m.object)
-                    if source in frontier or target in frontier:
-                        structure_scores[key]=max(structure_scores.get(key,0),1/(depth+1))
-                        next_frontier.update((source,target))
-                frontier=next_frontier-visited;visited.update(next_frontier)
+            structure_scores=self._structure_scores(state,user_id,session_id,include_archived,
+                                                    records,text,entity,hops)
             structure_scores=dict(sorted(structure_scores.items(),key=lambda p:(-p[1],p[0]))[:candidate_count])
         candidates=set(semantic_scores)|set(lexical_scores)|set(structure_scores)
         ranking_diagnostics=None
@@ -877,7 +902,9 @@ class MemoryStore:
             changes=[];events=[];targets={};summaries=[];summary_checks=[]
             if enable_conflict:
                 for m in partition:
-                    if m.status=="superseded" and not m.protected:targets[m.id]=(m,"conflict_superseded")
+                    if (m.status=="superseded" and not m.protected and
+                            m.valid_to is not None and m.valid_to<=now):
+                        targets[m.id]=(m,"conflict_superseded")
             if enable_time:
                 for m in partition:
                     if (m.status=="active" and not m.protected and not m.permanent and
