@@ -995,11 +995,26 @@ class MemoryStore:
                 self._index_cache.clear();self._lexical_cache.clear();self._temporal_cache.clear()
             return {"seq":seq,"deleted_ids":sorted(ids)}
 
-    def timeline(self,user_id,session_id,memory_id=None):
-        state=self._state
+    @staticmethod
+    def _timeline(state,user_id,session_id,memory_id=None):
         return [dict(e) for e in state.events if e["user_id"]==user_id and
                 (e.get("shared") or e["session_id"]==session_id) and
                 (memory_id is None or e["memory_id"]==memory_id)]
+
+    def timeline(self,user_id,session_id,memory_id=None):
+        return self._timeline(self._state,user_id,session_id,memory_id)
+
+    def session_view(self,user_id,session_id):
+        """Render records and events from a single committed state."""
+        state=self._state
+        rows=[]
+        for m in state.memories.values():
+            if self._accessible(m,user_id,session_id):
+                row=m.public()
+                row.pop("embedding")
+                row.pop("archive_ref")
+                rows.append(row)
+        return dict(seq=state.seq,memories=rows,events=self._timeline(state,user_id,session_id))
 
     def list_memories(self,user_id,session_id,*,include_archived=True):
         state=self._state

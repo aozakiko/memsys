@@ -40,6 +40,7 @@ def main(argv=None):
             p.add_argument("--summary-trigger-tokens",type=int)
     sub.add_parser("stats")
     p=sub.add_parser("serve");p.add_argument("--port",type=int,default=8765)
+    p.add_argument("--open-browser",action="store_true",help="Open the local walkthrough on startup")
     args=parser.parse_args(argv)
     options=dict(vector_backend=args.embedding,embedding_model=args.embedding_model,
                  embedding_model_path=args.embedding_path,lexical_backend=args.lexical_backend,
@@ -58,7 +59,7 @@ def main(argv=None):
         if args.model_extraction:options['extractor']=TransformersExtractor(generator)
     if args.command=="serve":
         from .web import serve
-        serve(args.data,port=args.port,qa=qa,**options)
+        serve(args.data,port=args.port,qa=qa,open_browser=args.open_browser,**options)
         return
     with MemoryStore(args.data,**options) as store:
         if args.command=="write":

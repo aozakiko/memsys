@@ -1,5 +1,7 @@
 # 核心 API 与实验接口
 
+第 14 周网页接口：`POST /api/replay` 传入 JSON 空对象，在独立临时库运行课程回放，返回六步操作、版本、事件、同一时点的检索结果和重启核对序号。`GET /api/view?user=u&session=s` 从同一已提交快照返回当前作用域的记录和事件，省略向量与归档文件名。`GET /api/timeline` 支持同样的作用域参数及可选的 `memory_id`。工作台默认使用 StudyExtractor，显式配置模型抽取时沿用该配置。见[演示说明](生命周期演示.md)。
+
 构造器可选 `ann_backend="hnsw", hnsw_m=16, ef_construction=100, ef_search=64`，对应命令行 `--ann-backend hnsw --hnsw-m 16 --ef-construction 100 --ef-search 64`，安装方式见 [V7](../../阶段04_实验评测/v7/README.md)。默认仍为 LSH。Faiss 图按快照、用户和会话在内存中重建，采用单位向量内积；M 控制连接规模，ef_construction 与 ef_search 分别控制建图和查询的搜索宽度。服务先取最多 max(candidate_count, ef_search) 个候选，再按可见区间过滤；候选不足且 exact_fallback=True 时，在可见集合内精确打分。查询返回 ann.backend、candidates、exact_fallback 和三个图参数。
 
 校园助手可注入 `from memory_system.course import StudyExtractor, history_at`，使用 `MemoryStore(path, extractor=StudyExtractor())`。同一进程、同一会话内，先写入选课或返回课程的表述，再写入含完整日期的实验通知。通知时间标记版本起点，提交日期作为客体与事件时间。带“第几次”的实验以限定条件区分。查历史时将带时区的 ISO 时间传给 `as_of=history_at(question, now)`，函数按东八区解析明确的记录日期，最晚取当前时间。

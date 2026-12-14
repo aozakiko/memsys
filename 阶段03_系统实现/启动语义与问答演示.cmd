@@ -1,6 +1,7 @@
 @echo off
 setlocal
 cd /d "%~dp0"
+if not defined BISHE_PYTHON if exist "%USERPROFILE%\anaconda3\python.exe" set "BISHE_PYTHON=%USERPROFILE%\anaconda3\python.exe"
 if not defined BISHE_PYTHON set "BISHE_PYTHON=python"
 "%BISHE_PYTHON%" -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)" >nul 2>&1
 if errorlevel 1 (

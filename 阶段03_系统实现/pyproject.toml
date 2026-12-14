@@ -20,7 +20,7 @@ memory-system = "memory_system.cli:main"
 include = ["memory_system*"]
 
 [tool.setuptools.package-data]
-memory_system = ["static/index.html"]
+memory_system = ["static/index.html", "static/app.css", "static/app.js"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

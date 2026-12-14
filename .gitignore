@@ -29,6 +29,8 @@
 !/阶段03_系统实现/memory_system/static/
 /阶段03_系统实现/memory_system/static/*
 !/阶段03_系统实现/memory_system/static/index.html
+!/阶段03_系统实现/memory_system/static/app.css
+!/阶段03_系统实现/memory_system/static/app.js
 /阶段03_系统实现/docs/*
 !/阶段03_系统实现/docs/*.md
 /阶段03_系统实现/scripts/*

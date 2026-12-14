@@ -1,11 +1,96 @@
-<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>长期记忆系统 · 本地演示</title>
-<style>:root{font:15px/1.6 system-ui,sans-serif;color:#182737;background:#eef3f6}body{max-width:1200px;margin:24px auto;padding:0 18px}h1{margin-bottom:2px}.muted{color:#617381}section{background:white;border:1px solid #d5dfe6;border-radius:10px;padding:20px;margin:16px 0}input,textarea,button,select{font:inherit;padding:8px;border:1px solid #b4c4ce;border-radius:5px}textarea{box-sizing:border-box;width:100%;height:90px}button{background:#145f73;color:white;cursor:pointer;margin:5px 5px 5px 0}label{display:inline-block;margin-right:12px}table{width:100%;border-collapse:collapse;font-size:13px}td,th{text-align:left;padding:7px;border-bottom:1px solid #d5dfe6;vertical-align:top}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#f0f5f8;padding:12px}#message{white-space:pre-wrap}.grid{display:grid;grid-template-columns:1fr 1fr;gap:16px}@media(max-width:800px){.grid{display:block}}.timeline{border-left:3px solid #177e93;padding-left:16px}.event{margin:12px 0}.warn{color:#8d520c}</style>
-<h1>智能体长期记忆存储系统</h1><div class="muted">段式文件 · 预写日志 · 快照读 · 时间版本 · 混合召回 · 归档恢复</div>
-<section><label>用户 <input id="user" value="demo-student"></label><label>会话 <input id="session" value="study-01"></label><button onclick="refresh()">切换 / 刷新</button><button onclick="post('/api/demo',{})">载入示例</button><div class="warn">当前模型后端见下方统计。离线模式使用字符哈希；语义模式使用本地嵌入模型。用户字段用于本机作用域测试，不提供身份认证。</div></section>
-<div class="grid"><section><h2>写入记忆</h2><textarea id="writeText" placeholder="我现在住在武汉；或使用 主体|关系|客体"></textarea><label><input id="shared" type="checkbox">显式共享至同用户其他会话</label><button onclick="post('/api/write',{text:val('writeText'),shared:checked('shared')})">抽取并写入</button></section>
-<section><h2>检索记忆</h2><textarea id="queryText" placeholder="查询内容，例如 数据结构老师的办公室"></textarea><label>历史日期 <input id="asof" type="date"></label><label>预算 <input id="budget" type="number" value="1000" style="width:80px"></label><button onclick="query()">检索证据</button><button onclick="answer()">生成回答</button><div class="muted">预算计量以结果中的 budget_method 与 tokenizer 为准。生成回答需要已配置本地生成模型，系统会另行检查完整提示与回答预留。</div></section></div>
-<section><h2>结果</h2><div id="message" aria-live="polite">选择“载入示例”开始。</div></section>
-<section><h2>生命周期维护</h2><label>活跃记忆上限 <input id="capacity" value="3" type="number" style="width:70px"></label><button onclick="post('/api/maintain',{max_active:Number(val('capacity')),enable_time:false})">按容量归档</button><button onclick="post('/api/maintain',{max_active:200,enable_capacity:false,consolidate:true})">同主题情节摘录整合</button><div class="muted">保护位不会自动淘汰；超限会返回 unsatisfied_budget。归档保留压缩原文，可按需恢复。</div></section>
-<section><h2>记忆列表</h2><div style="overflow:auto"><table><thead><tr><th>内容 / 主体关系客体</th><th>类型与状态</th><th>有效期</th><th>版本 / 保护</th><th>操作</th></tr></thead><tbody id="memories"></tbody></table></div></section>
-<div class="grid"><section><h2>记忆时间线</h2><div id="timeline" class="timeline"></div></section><section><h2>存储与恢复统计</h2><pre id="stats"></pre></section></div>
-<script>const $=id=>document.getElementById(id),val=id=>$(id).value,checked=id=>$(id).checked;const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));function ctx(){return{user_id:val('user'),session_id:val('session')}}async function post(url,data){try{let r=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({...ctx(),...data})}),j=await r.json();$('message').textContent=JSON.stringify(j,null,2);await refresh()}catch(e){$('message').textContent=e.message}}function query(){let x={text:val('queryText'),token_budget:Number(val('budget'))};if(val('asof'))x.as_of=val('asof');post('/api/query',x)}function answer(){let x={text:val('queryText'),token_budget:Number(val('budget'))};if(val('asof'))x.as_of=val('asof');post('/api/answer',x)}async function refresh(){const q=new URLSearchParams({user:val('user'),session:val('session')});try{const [m,t,s]=await Promise.all(['memories','timeline','stats'].map(async n=>(await fetch('/api/'+n+'?'+q)).json()));$('memories').innerHTML=m.map(x=>`<tr><td>${esc(x.content||'[压缩归档]')}<br><span class="muted">${esc(x.subject)} → ${esc(x.predicate)} → ${esc(x.object)}</span></td><td>${esc(x.kind)} / ${esc(x.status)}</td><td>${esc(x.valid_from)}<br>至 ${esc(x.valid_to||'长期')}</td><td>v${x.version} / ${x.protected?'保护':'常规'}</td><td>${x.status==='archived'?`<button data-restore="${esc(x.id)}">恢复</button>`:''}<button data-delete="${esc(x.id)}">删除</button></td></tr>`).join('');$('timeline').innerHTML=t.slice(-40).reverse().map(x=>`<div class="event"><strong>${esc(x.event)}</strong><br><small>${esc(x.at)}<br>${esc(x.memory_id.slice(0,12))}${x.reason?' · '+esc(x.reason):''}</small></div>`).join('');$('stats').textContent=JSON.stringify(s,null,2);document.querySelectorAll('[data-restore]').forEach(b=>b.onclick=()=>post('/api/restore',{memory_id:b.dataset.restore}));document.querySelectorAll('[data-delete]').forEach(b=>b.onclick=()=>post('/api/delete',{memory_id:b.dataset.delete}))}catch(e){$('message').textContent=e.message}}refresh();</script></html>
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>MemSys · 智能体长期记忆存储系统</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/app.css">
+  <script defer src="/app.js"></script>
+</head>
+<body>
+<header>
+  <div class="shell bar">
+    <div class="brand"><svg aria-hidden="true" width="34" height="34" viewBox="0 0 36 36" fill="none" stroke="#75ead4" stroke-width="2.2" stroke-linejoin="round">
+      <path d="M2 11 18 3 34 11 18 19Z" fill="#75ead4"/>
+      <path d="m2 18 16 8 16-8M2 25l16 8 16-8"/></svg>MemSys</div>
+    <nav><button id="guideTab" aria-pressed="true">生命周期演示</button><button id="labTab" aria-pressed="false">记忆工作台</button></nav>
+    <span class="system">智能体长期记忆存储系统</span>
+  </div>
+</header>
+<main class="shell">
+  <p id="error" role="alert" hidden></p>
+  <div id="guide">
+    <div class="heading">
+      <div><div class="eyebrow">校园学习助手 <i></i> 课程改期</div>
+      <h1>记忆生命周期</h1>
+      <p>跟踪一条实验通知，比较不同时间点的检索结果。</p></div>
+      <div class="controls"><button id="again">重新运行</button><button id="back">上一步</button><button class="primary" id="next">下一步 →</button></div>
+    </div>
+    <div id="waiting" role="status">正在写入课程通知并核对回放记录…</div>
+    <div id="loaded" hidden>
+      <div id="steps" aria-label="选择演示步骤"></div>
+      <div class="columns">
+        <section class="panel history">
+          <div class="title"><h2>事件时间线</h2><span id="eventCount" class="small"></span></div>
+          <div class="filters" id="filters" aria-label="按版本筛选"></div>
+          <div id="events"></div>
+        </section>
+        <section class="panel detail">
+          <div class="scene">
+            <svg viewBox="0 0 190 130" aria-hidden="true" class="art" stroke="currentColor" fill="none" stroke-width="1.5" stroke-linejoin="round">
+              <path d="M5 94h41m95-55h38M30 31h27v21m85 24h23v31h16" stroke-dasharray="4 3"/>
+              <circle cx="5" cy="94" r="3"/><circle cx="30" cy="31" r="3"/><circle cx="179" cy="39" r="3"/><circle cx="181" cy="107" r="3"/>
+              <path d="m43 86 53-27 54 27-54 27z" fill="#9ad9cb"/>
+              <path d="m43 70 53-27 54 27-54 27z" fill="#cff0e7"/>
+              <path d="m43 54 53-27 54 27-54 27z" fill="white"/>
+              <path d="m74 54 22-11 22 11-22 11z" fill="#109980"/>
+              <path d="M96 10v22m-7-7 7 7 7-7"/>
+            </svg>
+            <div class="eyebrow" id="moment"></div><h2 id="stage"></h2><p id="why" aria-live="polite"></p>
+          </div>
+          <div class="body">
+            <div class="title"><h2>版本对照</h2><span id="seq" class="small"></span></div>
+            <div id="versions"></div>
+            <h2 id="question"></h2><div id="answers"></div>
+            <label id="archiveOption" hidden><input type="checkbox" id="archiveRead"> 包含归档</label>
+            <details id="evidence"><summary>查看检索依据</summary><div id="evidenceBody"></div></details>
+          </div>
+        </section>
+      </div>
+      <p class="foot" id="note"></p>
+    </div>
+  </div>
+  <div id="lab" hidden>
+    <div class="heading"><div><div class="eyebrow">本地存储</div><h1>记忆工作台</h1><p id="engine"></p></div></div>
+    <form class="panel toolbar" id="scope">
+      <label>用户<input required id="user" value="demo-student"></label><label>会话<input required id="session" value="study-01"></label>
+      <button type="submit" class="primary">切换 / 刷新</button><button type="button" id="seed">载入示例</button>
+    </form>
+    <div id="scopeNote" class="small"></div>
+    <fieldset id="operations">
+      <div class="pair">
+        <form id="write" class="panel body"><h2>写入记忆</h2>
+          <textarea id="writeText" required aria-label="写入内容" placeholder="例如：我现在住在武汉。"></textarea>
+          <div class="tools"><label><input id="shared" type="checkbox"> 同用户跨会话共享</label><button class="primary">抽取并写入</button></div>
+        </form>
+        <form id="query" class="panel body"><h2>检索与问答</h2>
+          <input id="queryText" required placeholder="想找哪条记忆？" aria-label="检索内容">
+          <div class="tools"><label>历史日期 <input id="asof" type="date"></label><label>预算 <input id="budget" type="number" min="0" required value="4000"></label></div>
+          <div class="tools"><label><input id="archived" type="checkbox"> 包含归档</label><button class="primary">检索证据</button><button id="generate">生成回答</button></div>
+        </form>
+      </div>
+      <section class="panel body" id="result" hidden><h2>操作结果</h2><div id="message" aria-live="polite"></div><details><summary>原始响应</summary><pre id="raw"></pre></details></section>
+      <section class="panel body"><div class="title"><h2>记忆列表</h2><span class="small" id="count"></span></div>
+        <div class="tools"><label>活跃上限 <input id="capacity" type="number" min="0" required value="3"></label>
+          <button id="limit">按容量归档</button><button id="conflicts">归档被取代版本</button><button id="summary">整合同主题情节</button></div>
+        <div id="records"></div>
+      </section>
+      <section class="panel body"><div class="title"><h2>记忆时间线</h2><button id="all">全部记录</button></div>
+        <p id="selected" class="small"></p><div id="timeline"></div>
+      </section>
+    </fieldset>
+    <details class="panel body"><summary>整库存储与恢复统计</summary><pre id="stats"></pre></details>
+  </div>
+</main>
+</body></html>
