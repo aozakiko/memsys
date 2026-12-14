@@ -55,6 +55,10 @@
 !/阶段04_实验评测/v4/protocol_v4.json
 /阶段04_实验评测/v5/*
 !/阶段04_实验评测/v5/run_consolidation.py
+!/阶段04_实验评测/v6/
+/阶段04_实验评测/v6/*
+!/阶段04_实验评测/v6/*.py
+!/阶段04_实验评测/v6/README.md
 
 __pycache__/
 *.pyc

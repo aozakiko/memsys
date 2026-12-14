@@ -18,6 +18,8 @@ python -X utf8 -m memory_system --data demo_data serve --port 8765
 
 ## 验证和复现
 
+[第 11 周数据与标注](阶段04_实验评测/v6/README.md)提供校园对话、LongMemEval 和 LoCoMo 的冻结清单生成、回放和标签校验。开发集回放从原始对话调用存储服务。
+
 从仓库根目录执行：
 
 ```powershell

@@ -23,3 +23,6 @@ jobs:
       - run: python '阶段04_实验评测/v4/verify_temporal_benchmark.py' "$RUNNER_TEMP/temporal-smoke"
       - run: python '阶段04_实验评测/v3/run_atomic_recovery.py' --random-trials 3 --output "$RUNNER_TEMP/atomic-recovery.json"
       - run: python '阶段04_实验评测/v5/run_consolidation.py' --groups 3 --output "$RUNNER_TEMP/consolidation.json"
+      - run: python -m pytest -q '阶段04_实验评测/v6/test_freeze.py'
+      - run: python '阶段04_实验评测/v6/freeze.py' build "$RUNNER_TEMP/campus" --campus-only
+      - run: python '阶段04_实验评测/v6/check_dev.py' "$RUNNER_TEMP/campus" "$RUNNER_TEMP/dev_replay.jsonl"
