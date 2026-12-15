@@ -38,7 +38,7 @@ class ValidityIndex:
     def _key(user_id, session_id, shared, status):
         return user_id, bool(shared), None if shared else session_id, status
 
-    def visible_ids(self, user_id, session_id, instant, *, historical, include_archived):
+    def visible_groups(self, user_id, session_id, instant, *, historical, include_archived):
         statuses = ["active"]
         if historical:
             statuses.append("superseded")
@@ -48,4 +48,8 @@ class ValidityIndex:
             for shared in (False, True):
                 posting = self._postings.get(self._key(user_id, session_id, shared, status))
                 if posting is not None:
-                    yield from posting.at(instant)
+                    yield posting.at(instant)
+
+    def visible_ids(self, *args, **kwargs):
+        for group in self.visible_groups(*args, **kwargs):
+            yield from group

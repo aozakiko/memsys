@@ -110,6 +110,24 @@ def test_reuse_temporal_index_without_reusing_access_metadata(tmp_path):
             store.query('u', 'mine', 'campus room', temporal_backend='unknown')
 
 
+@pytest.mark.parametrize("backend", ["lsh", "hnsw"])
+def test_full_view_and_scoped_fallback_match_scan(tmp_path, backend):
+    if backend == "hnsw":
+        pytest.importorskip("faiss")
+    with MemoryStore(tmp_path, ann_backend=backend) as s:
+        private = s.write("u","mine","campus East", now=1, valid_to=20)["id"]
+        shared = s.write("u","else","campus West", now=2, shared=True)["id"]
+        view = s.snapshot()
+        assert matching_queries(s) == {private, shared}
+        s.query("u","mine","campus",now=11,token_budget=10000)
+        assert matching_queries(s,as_of=20) == {shared}
+        assert matching_queries(s,session="else") == {shared}
+        s.write("v","mine","campus secret",now=1,shared=True)
+        assert matching_queries(s) == {private, shared}
+        assert matching_queries(s,snapshot=view) == {private,shared}
+        assert matching_queries(s,as_of=0) == set()
+
+
 def test_indexes_use_snapshot_identity_not_numeric_version(tmp_path):
     with MemoryStore(tmp_path / 'one') as a, MemoryStore(tmp_path / 'two') as b:
         east = a.write('u', 'mine', 'campus East', valid_from=0, now=0)['id']

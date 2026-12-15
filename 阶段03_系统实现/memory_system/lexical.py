@@ -27,23 +27,27 @@ class BM25Index:
             self.lengths[key] = sum(terms.values())
             for term, count in terms.items():
                 self.postings[term][key] = count
+        self.total_length = sum(self.lengths.values())
 
     def search(self, text, allowed=None, count=40):
         if count < 0:
             raise ValueError('count must be non-negative')
         if count == 0:
             return []
-        allowed = set(self.lengths) if allowed is None else set(allowed) & set(self.lengths)
-        n = len(allowed)
+        if allowed is None:
+            n, total = len(self.lengths), self.total_length
+        else:
+            allowed = self.lengths.keys() & allowed
+            n, total = len(allowed), sum(self.lengths[key] for key in allowed)
         if not n:
             return []
-        average = sum(self.lengths[key] for key in allowed) / n
+        average = total / n
         if not average:
             return []
         scores = defaultdict(float)
         for term in set(tokenize(text)):
             posting = self.postings.get(term, {})
-            matching = allowed.intersection(posting)
+            matching = posting if allowed is None else allowed.intersection(posting)
             df = len(matching)
             if not df:
                 continue

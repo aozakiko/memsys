@@ -677,9 +677,14 @@ class MemoryStore:
 
     def _eligible_records(self,state,user_id,session_id,instant,historical,include_archived,backend):
         if backend=="indexed":
-            ids=self._get_temporal_index(state).visible_ids(user_id,session_id,instant,
-                                                           historical=historical,include_archived=include_archived)
-            return {mid:state.memories[mid] for mid in ids}
+            groups=tuple(self._get_temporal_index(state).visible_groups(
+                user_id,session_id,instant,historical=historical,include_archived=include_archived))
+            # Every ID occurs in at most one posting; only an unfiltered
+            # posting returns a tuple. Keep access metadata from this snapshot.
+            if (all(isinstance(group,tuple) for group in groups)
+                    and sum(map(len,groups))==len(state.memories)):
+                return state.memories
+            return {mid:state.memories[mid] for group in groups for mid in group}
         records={}
         for memory in state.memories.values():
             if not self._accessible(memory,user_id,session_id):continue
@@ -737,15 +742,17 @@ class MemoryStore:
             index=self._build_index(vectors)
         query_vector=self._vector(text,query=True)
         semantic_scores={};lexical_scores={};structure_scores={};diagnostics={}
+        # A full view includes all index entries, including materialized archives.
+        allowed = None if records is state.memories else set(records)
         if enable_semantic:
-            semantic_scores,diagnostics=index.search(query_vector,set(records)&set(index.vectors),
+            semantic_scores,diagnostics=index.search(query_vector,allowed,
                                                       candidate_count,exact_fallback)
             semantic_scores=dict(semantic_scores)
         query_terms=set(tokenize(text))
         lexical_diagnostics={"backend":self.lexical_backend}
         if enable_lexical and self.lexical_backend=="bm25":
             lexical_index=self._get_lexical_index(state,user_id,session_id,include_archived)
-            lexical_scores=dict(lexical_index.search(text,allowed=set(records),count=candidate_count))
+            lexical_scores=dict(lexical_index.search(text,allowed=allowed,count=candidate_count))
             lexical_diagnostics=lexical_index.diagnostics()
         elif enable_lexical:
             for key,m in records.items():

@@ -189,7 +189,10 @@ class LSHIndex:
             # One-bit probes improve recall for small Chinese benchmark sets.
             for bit in range(self.bits):
                 candidates.update(self.buckets[i].get(signature ^ (1 << bit), ()))
-        candidates.intersection_update(allowed)
+        if allowed is not None:
+            candidates.intersection_update(allowed)
+        else:
+            allowed = self.vectors
         used_fallback = exact_fallback and len(candidates) < min(count, len(allowed))
         if used_fallback:
             candidates = set(allowed)
@@ -212,7 +215,15 @@ class LSHIndex:
                     refine.update(key for key,_ in positive[start:end])
                 start = end
             tie_refinements = len(refine)
-            scores = [(key,max(0.0,cosine(vector,self.vectors[key]) if key in refine else value))
+            # A sparse hash query often has a single nonzero coordinate.
+            # Preserve the order of the scalar dot product for tie breaking.
+            nonzero = [(i,x) for i,x in enumerate(vector) if x]
+            def exact(key):
+                other = self.vectors[key]
+                if len(nonzero)*4 < len(vector) and len(other)==len(vector):
+                    return sum(x*other[i] for i,x in nonzero)
+                return cosine(vector,other)
+            scores = [(key,max(0.0,exact(key) if key in refine else value))
                       for key,value in raw]
         else:
             scores = [(key,max(0.0,cosine(vector,self.vectors[key]))) for key in candidates]
@@ -240,6 +251,8 @@ class HNSWIndex:
 
     def search(self, vector, allowed, count=40, exact_fallback=True):
         import numpy as np
+        if allowed is None:
+            allowed = self.vectors.keys()
         limit = min(count, len(allowed))
         candidates = []
         if self.graph is not None and limit > 0:
@@ -249,7 +262,7 @@ class HNSWIndex:
             candidates = [self.keys[i] for i in positions[0] if i >= 0 and self.keys[i] in allowed]
         fallback = exact_fallback and len(candidates) < limit
         if fallback:
-            candidates = allowed.intersection(self.vectors)
+            candidates = self.vectors.keys() & allowed
         scores = [(key, max(0.0, cosine(vector, self.vectors[key]))) for key in candidates]
         return sorted(scores, key=lambda pair: (-pair[1], pair[0]))[:limit], {
             "backend":"faiss_hnsw", "candidates":len(candidates), "exact_fallback":fallback, **self.params}
