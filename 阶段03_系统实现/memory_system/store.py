@@ -179,7 +179,7 @@ class MemoryStore:
                  extractor=None,summarizer=None,clock=None,lsh_tables=4,lsh_bits=10,event_limit=10000,
                  multi_value_predicates=None,embedder=None,embedding_model_path=None,
                  lexical_backend="bm25",default_tokenizer=None,ann_backend="lsh",
-                 hnsw_m=16,ef_construction=100,ef_search=64):
+                 hnsw_m=16,ef_construction=100,ef_search=64,background_checkpoint=False):
         if ann_backend not in {"lsh","hnsw"}:
             raise ValueError("ann_backend must be lsh or hnsw")
         if ann_backend=="hnsw":
@@ -207,6 +207,13 @@ class MemoryStore:
         (self.path/"archive").mkdir(exist_ok=True)
         self._lock=_WriterLock(self.path/"writer.lock")
         self._mutex=threading.RLock()
+        self._checkpoint_done=threading.Condition(self._mutex)
+        self.background_checkpoint=bool(background_checkpoint)
+        self._checkpoint_target=None
+        self._checkpoint_error=None
+        self._checkpoint_waiters=0
+        self._rotate_segment=False
+        self._closing=False
         self._index_mutex=threading.Lock()
         self.clock=clock or time.time
         self.segment_bytes=max(128,int(segment_bytes))
@@ -239,7 +246,9 @@ class MemoryStore:
             self._lock.close();raise
 
     def _assert_open(self):
-        if self._closed:raise RuntimeError("MemoryStore is closed")
+        if self._closed or self._closing:raise RuntimeError("MemoryStore is closed")
+        if self._checkpoint_error is not None:
+            raise RuntimeError("Background checkpoint failed; close and reopen to recover") from self._checkpoint_error
         if self._failed:raise RuntimeError("MemoryStore has an uncertain I/O failure; close and reopen to recover")
 
     def _failpoint(self,name):
@@ -254,15 +263,23 @@ class MemoryStore:
         temp=path.with_suffix(path.suffix+".tmp")
         with open(temp,"wb") as f:
             f.write(raw);f.flush();os.fsync(f.fileno())
-        if path.name=="checkpoint.json":self._failpoint("checkpoint_before_replace")
-        os.replace(temp,path)
+        self._replace(temp,path)
+
+    @staticmethod
+    def _replace(temp,path):
+        # Short-lived sharing conflicts on Windows can block an atomic rename.
+        for attempt in range(5):
+            try:
+                os.replace(temp,path)
+                break
+            except PermissionError as exc:
+                if getattr(exc,"winerror",None) not in (5,32,33) or attempt==4:
+                    raise
+                time.sleep(.01*2**attempt)
         if os.name!="nt":
             descriptor=os.open(str(path.parent),os.O_RDONLY)
             try:os.fsync(descriptor)
             finally:os.close(descriptor)
-
-    def _atomic(self,path,value):
-        self._atomic_raw(path,canonical(value))
 
     def _read_records(self,path):
         if not path.exists():return []
@@ -336,12 +353,13 @@ class MemoryStore:
             self._append(self.path/"wal.jsonl",record)
             self._failpoint("after_wal_fsync")
             segments=sorted((self.path/"segments").glob("segment-*.jsonl"))
-            if segments and segments[-1].stat().st_size<self.segment_bytes:
+            if segments and not self._rotate_segment and segments[-1].stat().st_size<self.segment_bytes:
                 segment=segments[-1]
             else:
                 number=int(segments[-1].stem.split("-")[-1])+1 if segments else previous.seq+1
                 segment=self.path/"segments"/f"segment-{number:012d}.jsonl"
             self._append(segment,record)
+            self._rotate_segment=False
             self._failpoint("after_segment_fsync")
             data=dict(previous.memories)
             for key in deleted:data.pop(key,None)
@@ -358,8 +376,12 @@ class MemoryStore:
                 if old is not None:self._write_lookup[self._write_key(old)].discard(old.id)
                 self._write_lookup[self._write_key(memory)].add(memory.id)
             self._failpoint("after_publish")
-            if self.checkpoint_every>0 and self._state.seq-self._last_checkpoint>=self.checkpoint_every:
-                self.checkpoint()
+            if (not self._checkpoint_waiters and self.checkpoint_every>0
+                    and self._state.seq-self._last_checkpoint>=self.checkpoint_every):
+                if not self.background_checkpoint:
+                    self.checkpoint()
+                elif self._checkpoint_target is None:
+                    self._start_checkpoint()
             return self._state.seq
 
     def snapshot(self,include_archived=True):
@@ -371,34 +393,137 @@ class MemoryStore:
                    if m.status=="archived"}
             return replace(state,archive_cache=MappingProxyType(cache))._reuse_indexes_from(state)
 
-    def checkpoint(self):
-        try:return self._checkpoint_impl()
-        except OSError:
+    def _stage_checkpoint(self,state):
+        # Write the same sorted, checksummed JSON as envelope(body), in chunks.
+        # Frozen records need neither a deepcopy of each embedding nor a second
+        # encoding of the full payload. Only the checkpoint writer owns this file.
+        temp=self.path/"checkpoint.json.tmp"
+        digest=hashlib.sha256()
+        with temp.open("wb") as f:
+            def emit(raw):
+                digest.update(raw)
+                f.write(raw)
+            f.write(b'{"payload":')
+            emit(b'{"events":'+canonical([dict(e) for e in state.events]))
+            emit(b',"format":1,"index_version":'+canonical(state.index_version)+b',"memories":[')
+            records=iter(state.memories.values())
+            for i in range(0,len(state.memories),256):
+                if i:emit(b',')
+                chunk=[vars(next(records)) for _ in range(min(256,len(state.memories)-i))]
+                emit(canonical(chunk)[1:-1])
+            emit(b'],"seq":'+canonical(state.seq)+b'}')
+            f.write(b',"sha256":"'+digest.hexdigest().encode("ascii")+b'"}')
+            f.flush()
+            os.fsync(f.fileno())
+        self._failpoint("checkpoint_before_replace")
+        return temp
+
+    def _checkpoint_cut(self):
+        # Called under the writer lock. All later writes start a new segment.
+        wal=self.path/"wal.jsonl"
+        segments=tuple((self.path/"segments").glob("segment-*.jsonl"))
+        self._rotate_segment=True
+        return self._state,segments,wal.stat().st_size if wal.exists() else 0
+
+    def _publish_checkpoint(self,cut,temp):
+        state,segments,offset=cut
+        self._replace(temp,self.path/"checkpoint.json")
+        self._failpoint("checkpoint_after_replace")
+        for segment in segments:
+            segment.unlink()
+        self._failpoint("checkpoint_after_segments")
+        wal=self.path/"wal.jsonl"
+        tail=b""
+        if self._state.seq>state.seq:
+            with wal.open("rb") as f:
+                f.seek(offset)
+                tail=f.read()
+            if not tail:
+                raise StorageCorruption("Missing post-checkpoint WAL")
+        self._atomic_raw(wal,tail)
+        self._failpoint("checkpoint_after_wal")
+        self._last_checkpoint=state.seq
+        return {"seq":state.seq,"memories":len(state.memories)}
+
+    def _start_checkpoint(self):
+        cut=self._checkpoint_cut()
+        self._checkpoint_target=cut[0].seq
+        try:
+            threading.Thread(target=self._save_background,args=(cut,),
+                             name="memory-checkpoint",daemon=True).start()
+        except Exception:
+            self._checkpoint_target=None
             self._failed=True
             raise
 
-    def _checkpoint_impl(self):
-        self._assert_open()
+    def _save_background(self,cut):
+        try:
+            while True:
+                temp=self._stage_checkpoint(cut[0])
+                with self._mutex:
+                    if not self._failed:
+                        self._publish_checkpoint(cut,temp)
+                    if (self._failed or self._closing or self._checkpoint_waiters or self.checkpoint_every<=0
+                            or self._state.seq-self._last_checkpoint<self.checkpoint_every):
+                        self._checkpoint_target=None
+                        self._checkpoint_done.notify_all()
+                        return
+                    # Coalesce missed periods into the newest committed view.
+                    cut=self._checkpoint_cut()
+                    self._checkpoint_target=cut[0].seq
+        except BaseException as exc:
+            with self._mutex:
+                self._checkpoint_error=exc
+                self._failed=True
+                self._checkpoint_target=None
+                self._checkpoint_done.notify_all()
+
+    def _drain_checkpoint(self):
+        self._checkpoint_waiters+=1
+        try:
+            self._checkpoint_done.wait_for(lambda:self._checkpoint_target is None)
+        finally:
+            self._checkpoint_waiters-=1
+
+    def wait_for_checkpoint(self,timeout=None):
+        """Wait for scheduled work only; checkpoint() also saves unscheduled writes."""
         with self._mutex:
-            state=self._state
-            body={"format":1,"seq":state.seq,"index_version":state.index_version,
-                  "memories":[asdict(m) for m in state.memories.values()],
-                  "events":[dict(e) for e in state.events]}
-            self._atomic(self.path/"checkpoint.json",envelope(body))
-            self._failpoint("checkpoint_after_replace")
-            # Only records at or below the atomically published checkpoint exist:
-            # the same mutex excludes another writer during compaction.
-            for segment in (self.path/"segments").glob("segment-*.jsonl"):segment.unlink()
-            self._atomic_raw(self.path/"wal.jsonl",b"")
-            self._last_checkpoint=state.seq
-            return {"seq":state.seq,"memories":len(state.memories)}
+            if not self._checkpoint_done.wait_for(lambda:self._checkpoint_target is None,timeout):
+                raise TimeoutError("Checkpoint still in progress")
+            self._assert_open()
+            return self._last_checkpoint
+
+    def checkpoint(self):
+        with self._mutex:
+            self._drain_checkpoint()
+            self._assert_open()
+            return self._save_current()
+
+    def _save_current(self):
+        try:
+            cut=self._checkpoint_cut()
+            return self._publish_checkpoint(cut,self._stage_checkpoint(cut[0]))
+        except Exception:
+            self._failed=True
+            raise
 
     def close(self):
-        if self._closed:return
-        try:
-            if not self._failed:self.checkpoint()
-        finally:
-            self._closed=True;self._working.clear();self._lock.close()
+        with self._mutex:
+            if self._closing:
+                self._checkpoint_done.wait_for(lambda:self._closed)
+                return
+            self._closing=True
+            try:
+                self._drain_checkpoint()
+                if self._checkpoint_error is not None:
+                    raise RuntimeError("Background checkpoint failed") from self._checkpoint_error
+                if not self._failed:
+                    self._save_current()
+            finally:
+                self._closed=True
+                self._working.clear()
+                self._lock.close()
+                self._checkpoint_done.notify_all()
 
     def __enter__(self):return self
     def __exit__(self,*args):self.close()
@@ -1013,13 +1138,19 @@ class MemoryStore:
 
     def delete(self,memory_id,user_id,session_id):
         with self._mutex:
+            self._drain_checkpoint()
+            self._assert_open()
             memory=self._state.memories.get(memory_id)
             if memory is None or not self._accessible(memory,user_id,session_id):raise KeyError("Memory not found")
             # Remove summaries derived from this source as well.
             ids={memory_id}
             ids.update(m.id for m in self._state.memories.values() if memory_id in m.summary_of)
-            seq=self._commit([], [self._event(memory,"deleted",self.clock())],list(ids))
-            self.checkpoint() # Compacts source text out of current WAL/segments.
+            self._checkpoint_waiters+=1
+            try:
+                seq=self._commit([], [self._event(memory,"deleted",self.clock())],list(ids))
+                self._save_current()
+            finally:
+                self._checkpoint_waiters-=1
             referenced={m.archive_ref for m in self._state.memories.values() if m.archive_ref}
             for path in (self.path/"archive").glob("*.json.zlib"):
                 if path.name not in referenced:path.unlink()
@@ -1056,14 +1187,18 @@ class MemoryStore:
                 and (include_archived or m.status!="archived")]
 
     def stats(self):
-        state=self._state
-        size=lambda paths:sum(p.stat().st_size for p in paths if p.exists())
-        categories={"segments":size((self.path/"segments").glob("*.jsonl")),
-                    "wal":size([self.path/"wal.jsonl"]),"checkpoint":size([self.path/"checkpoint.json"]),
-                    "archive":size((self.path/"archive").glob("*.json.zlib"))}
+        with self._mutex:
+            state=self._state
+            checkpoint={"background":self.background_checkpoint,"target":self._checkpoint_target,
+                        "published":self._last_checkpoint,"failed":self._checkpoint_error is not None}
+            size=lambda paths:sum(p.stat().st_size for p in paths if p.exists())
+            categories={"segments":size((self.path/"segments").glob("*.jsonl")),
+                        "wal":size([self.path/"wal.jsonl"]),"checkpoint":size([self.path/"checkpoint.json"]),
+                        "archive":size((self.path/"archive").glob("*.json.zlib"))}
         categories["total"]=sum(categories.values())
         active=[m for m in state.memories.values() if m.status=="active"]
         return {"seq":state.seq,"index_version":state.index_version,"count":len(state.memories),"failed":self._failed,
+                "checkpoint":checkpoint,
                 "active":len(active),"statuses":dict(Counter(m.status for m in state.memories.values())),
                 "bytes_by_type":categories,"active_content_bytes":sum(len(m.content.encode("utf-8")) for m in active),
                 "index_ids":sorted(m.id for m in state.memories.values() if m.status in {"active","superseded"}),

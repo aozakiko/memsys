@@ -71,10 +71,18 @@ with MemoryStore('run_data', checkpoint_every=64, segment_bytes=2_000_000) as st
 - `stats()`：返回 `seq/index_version/count/active/statuses/bytes_by_type/active_content_bytes/index_ids/embedding_backend/recovery_seconds`。
 - `checkpoint()`：刷盘并压缩当前状态，返回 `seq/memories`；`close()` 会建立检查点并释放写锁。
 
+### 周期检查点
+
+默认同步保存。设置 `MemoryStore(path, checkpoint_every=64, background_checkpoint=True)` 后，每次提交先同步写入 WAL 和数据段、发布快照。达到周期时，单个工作线程将固定快照写入临时文件，前台从新数据段继续写。发布检查点时持有写锁，原子替换检查点后，删除固定时已有的数据段，并用边界之后的 WAL 内容原子替换日志。磁盘格式兼容同步模式。
+
+- `stats()["checkpoint"]`：`background` 表示是否配置后台模式，`target` 为正在保存的提交号（空闲时为 None），`published` 为已发布提交号，`failed` 表示后台任务失败。写入超过一个周期时，线程完成当前任务后合并保存最新快照。
+- `wait_for_checkpoint(timeout=None)`：等待已调度的周期任务完成，返回已发布提交号，超时抛出 `TimeoutError`。需要覆盖未达到周期的写入时调用 `checkpoint()`。
+- 显式保存、删除和关闭等待已有任务结束，再同步保存当前状态。后台写入失败通过等待、后续请求和关闭报告，释放目录后重新打开可从持久日志恢复。
+
 ## 故障注入
 
 仅在专门测试子进程中设置环境变量 `MEMORY_SYSTEM_CRASH_AT`：
 
-`after_wal_fsync`、`after_segment_fsync`、`after_publish`、`checkpoint_before_replace`、`checkpoint_after_replace`。
+`after_wal_fsync`、`after_segment_fsync`、`after_publish`、`checkpoint_before_replace`、`checkpoint_after_replace`、`checkpoint_after_segments`、`checkpoint_after_wal`。
 
 命中后 `os._exit(77)`，不会执行清理函数。每个进程自行将收到的写入确认记到独立 ACK 文件，恢复后逐项核对，不把已开始但未确认的请求当作丢失。以上确定点测试需另配随机时刻强制终止实验，后者由阶段04脚本实施。
